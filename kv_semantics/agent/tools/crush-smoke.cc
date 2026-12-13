@@ -97,6 +97,7 @@ int main(int argc, const char** argv)
     const char* mon_host = get_arg(argc, argv, "--mon-host");
     const char* client_name = get_arg(argc, argv, "--client-name");
     const char* client_key = get_arg(argc, argv, "--client-key");
+    const char* addrs = get_arg(argc, argv, "--addrs");
     const char* log_dir = get_arg(argc, argv, "--log-dir");
     const char* wait_arg = get_arg(argc, argv, "--wait");
     const char* pool_name = get_arg(argc, argv, "--pool-name");
@@ -104,9 +105,10 @@ int main(int argc, const char** argv)
     bool flag_create_only = has_flag(argc, argv, "--create-only");
     bool flag_delete_only = has_flag(argc, argv, "--delete-only");
 
-    if (!mon_host || !client_name || !client_key) {
+    if (!mon_host || !client_name || !client_key || !addrs) {
         std::cerr << "usage: crush-smoke --mon-host <hosts> "
                      "--client-name <client.name> --client-key <raw-cephx-key> "
+                     "--addrs <management-ip|0.0.0.0,business-ip[,business-ip...]> "
                      "[--log-dir <directory>] [--wait <seconds>] "
                      "[--pool-name <kvpool-name>] [--ns-name <kvns-name>] "
                      "[--create-only] [--delete-only]"
@@ -138,7 +140,7 @@ int main(int argc, const char** argv)
     config.osd_uuid = "bffe722f-e279-4919-99cb-82f9584172b4";
     config.osd_mon_heartbeat_interval = 10;
     config.boot_beacon_delay = 5;
-    config.addrs = "0.0.0.0:0";
+    config.addrs = addrs;
 
     int32_t result =
         kv_agent_init(agent, &config, KV_OSD_AGENT_ABI_VERSION, sizeof(config), log_dir);

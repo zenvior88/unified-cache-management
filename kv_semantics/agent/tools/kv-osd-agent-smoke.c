@@ -95,7 +95,7 @@ static void usage(const char* program)
             "usage: %s [--library <so>] --mon-host <hosts> --osd-id <id> "
             "--osd-key <cephx-key> --osd-uuid <uuid> [--dpu-id <id>] "
             "[--heartbeat-interval <seconds>] [--boot-beacon-delay <seconds>] "
-            "--addrs <ip1[,ip2,...]> "
+            "--addrs <management-ip|0.0.0.0,business-ip[,business-ip...]> "
             "[--runtime <seconds>] [--restart-count <count>] "
             "[--log-dir <directory>]\n",
             program);

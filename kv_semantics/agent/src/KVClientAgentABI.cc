@@ -165,18 +165,16 @@ KV_CLIENT_AGENT_EXPORT int32_t kv_client_agent_init(kv_client_agent_handle* hand
     if (configSize != sizeof(kv_client_agent_config)) { return KV_CLIENT_AGENT_INVALID_ARGUMENT; }
     std::lock_guard<std::mutex> lifecycleLock(handle->lifecycleMutex);
     if (handle->initialized.load()) { return KV_CLIENT_AGENT_INTERNAL_ERROR; }
-    if (config->mon_host == nullptr || config->mon_host[0] == '\0' ||
-        config->client_name == nullptr || config->client_name[0] == '\0' ||
-        config->client_key == nullptr || config->client_key[0] == '\0' ||
+    if (config->dpu_seed_addrs == nullptr || config->dpu_seed_addrs[0] == '\0' ||
+        config->expected_fsid == nullptr || config->expected_fsid[0] == '\0' ||
         config->view_refresh_interval < 0 || config->view_fetch_timeout < 0) {
         return KV_CLIENT_AGENT_INVALID_ARGUMENT;
     }
 
     try {
         agent::KVClientAgentConfig agentConfig;
-        agentConfig.mon_host = config->mon_host;
-        agentConfig.client_name = config->client_name;
-        agentConfig.client_key = config->client_key;
+        agentConfig.dpu_seed_addrs = config->dpu_seed_addrs;
+        agentConfig.expected_fsid = config->expected_fsid;
         agentConfig.view_refresh_interval = config->view_refresh_interval == 0
                                                 ? KV_VIEW_REFRESH_INTERVAL_DEFAULT
                                                 : config->view_refresh_interval;

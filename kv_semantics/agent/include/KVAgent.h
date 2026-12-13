@@ -53,6 +53,7 @@ typedef struct kv_osd_agent_config {
     const char* osd_uuid;
     uint32_t osd_mon_heartbeat_interval;
     uint32_t boot_beacon_delay;
+    // management_ip,business_ip[,business_ip...]; use 0.0.0.0 for a shared network.
     const char* addrs;
 } kv_osd_agent_config;
 

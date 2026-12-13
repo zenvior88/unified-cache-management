@@ -82,6 +82,7 @@ constexpr int MON_DISCONNECT_DOWN_THRESHOLD_SEC = 900;
 constexpr int INIT_RETRY_INTERVAL_SEC = 60;
 // OSD Agent 固定监听端口, 配置未指定端口时使用此值
 constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
+constexpr uint32_t KV_OSD_AGENT_NONCE = 0;
 // 创建 kv 命名空间 pool 时使用的 pg_num 固定值
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
 constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
@@ -128,13 +129,6 @@ int parse_public_addrs(const std::string& value, entity_addrvec_t* result,
         // 配置未指定端口时固定使用 6800, 确保 Client Agent 能从 OSDMap
         // 中获取到可连接的地址.
         if (address.get_port() == 0) { address.set_port(KV_OSD_AGENT_DEFAULT_PORT); }
-        if (logger) {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "parse_public_addrs: token='" + token + "' parsed=" +
-                          address.get_legacy_str() + " type=" + std::to_string(address.get_type()) +
-                          " port=" + std::to_string(address.get_port()) +
-                          " nonce=" + std::to_string(address.get_nonce()));
-        }
         if (std::find(parsed.v.begin(), parsed.v.end(), address) != parsed.v.end()) {
             return -EINVAL;
         }
@@ -147,6 +141,16 @@ int parse_public_addrs(const std::string& value, entity_addrvec_t* result,
 
     result->v = std::move(parsed.v);
     return 0;
+}
+
+std::string format_addrs(const entity_addrvec_t& addrs)
+{
+    std::string result;
+    for (const auto& addr : addrs.v) {
+        if (!result.empty()) { result += ", "; }
+        result += addr.get_legacy_str();
+    }
+    return result;
 }
 
 enum class AgentState {
@@ -169,28 +173,21 @@ public:
 
     bool ms_dispatch(Message* m) override
     {
-        switch (m->get_type()) {
-            case CEPH_MSG_OSD_MAP: {
-                auto* osdmap_msg = static_cast<MOSDMap*>(m);
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "received MOSDMap from " + std::string(m->get_source().type_str()) + "." +
-                              std::to_string(m->get_source().num()) +
-                              " maps=" + std::to_string(osdmap_msg->maps.size()) +
-                              " incr=" + std::to_string(osdmap_msg->incremental_maps.size()) +
-                              " data_len=" + std::to_string(osdmap_msg->get_data_len()));
-                // Distinguish a pull request from a MON-pushed OSDMap:
-                // pull requests carry current_epoch in the data bufferlist and
-                // have empty maps + incremental_maps.
-                if (osdmap_msg->maps.empty() && osdmap_msg->incremental_maps.empty() &&
-                    osdmap_msg->get_data_len() > 0) {
-                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                              "identified as OSDMap pull request from " +
-                                  std::string(m->get_source().type_str()) + "." +
-                                  std::to_string(m->get_source().num()));
-                    return handle_get_osdmap_request(osdmap_msg);
-                }
-                return handle_osdmap(osdmap_msg);
+        const auto peer_type = m->get_connection()->get_peer_type();
+        if (peer_type == CEPH_ENTITY_TYPE_CLIENT && m->get_type() == CEPH_MSG_OSD_MAP) {
+            auto* request = static_cast<MOSDMap*>(m);
+            if (request->maps.empty() && request->incremental_maps.empty() &&
+                request->get_data_len() == sizeof(epoch_t)) {
+                return handle_get_osdmap_request(request);
             }
+        }
+        // AUTH_NONE clients can pull maps, but only MON can send control messages.
+        if (peer_type != CEPH_ENTITY_TYPE_MON || !m->get_source().is_mon()) {
+            m->put();
+            return true;
+        }
+        switch (m->get_type()) {
+            case CEPH_MSG_OSD_MAP: return handle_osdmap(static_cast<MOSDMap*>(m));
             case MSG_OSD_PG_CREATE2: return handle_pg_create(static_cast<MOSDPGCreate2*>(m));
             default:
                 AGENT_LOG(logger, ::agent::LogLevel::ERROR,
@@ -219,28 +216,22 @@ public:
 
     bool ms_handle_reset(Connection* c) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                  "messenger connection reset from peer=" + c->get_peer_addr().get_legacy_str());
+        log_connection(c, "reset", ::agent::LogLevel::WARNING);
         return false;
     }
 
     void ms_handle_connect(Connection* c) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "outbound connection established to peer=" + c->get_peer_addr().get_legacy_str());
+        log_connection(c, "connected", ::agent::LogLevel::INFO);
     }
 
     void ms_handle_accept(Connection* c) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "inbound connection accepted from peer=" + c->get_peer_addr().get_legacy_str());
+        log_connection(c, "accepted", ::agent::LogLevel::INFO);
     }
 
-    bool ms_handle_fast_authentication(Connection* con) override
+    bool ms_handle_fast_authentication(Connection*) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::DEBUG,
-                  "ms_handle_fast_authentication peer=" + con->get_peer_addr().get_legacy_str() +
-                      " peer_type=" + std::to_string(con->get_peer_type()));
         // Accept the connection once the authorizer has been verified by
         // MonClient::handle_auth_request.  Returning false here would cause
         // a valid authorizer to be treated as a failure.
@@ -249,18 +240,24 @@ public:
 
     void ms_handle_remote_reset(Connection* c) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                  "messenger remote reset from peer=" + c->get_peer_addr().get_legacy_str());
+        log_connection(c, "remote_reset", ::agent::LogLevel::WARNING);
     }
 
     bool ms_handle_refused(Connection* c) override
     {
-        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                  "messenger connection refused peer=" + c->get_peer_addr().get_legacy_str());
+        log_connection(c, "refused", ::agent::LogLevel::ERROR);
         return false;
     }
 
 private:
+    void log_connection(Connection* c, const char* event, ::agent::LogLevel level) const
+    {
+        const auto peer = ceph_entity_type_name(c->get_peer_type());
+        AGENT_LOG(logger, level,
+                  "[CONN] osd=" + std::to_string(osd_id) + " event=" + event +
+                      " peer_type=" + peer + " peer=" + c->get_peer_addr().get_legacy_str());
+    }
+
     bool handle_osdmap(MOSDMap* msg)
     {
         std::lock_guard l(lock);
@@ -310,10 +307,6 @@ private:
         cached_full.epoch = 0;
         cached_full.bl.clear();
 
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "received OSD map epoch " + std::to_string(osdmap.get_epoch()) + " up " +
-                      std::to_string(osdmap.get_num_up_osds()) + "/" +
-                      std::to_string(osdmap.get_num_osds()));
         // We should check osdmap.is_up(osd_id) because if this osd was marked down by
         // monitor, it can still receive osdmap but all the heartbeat(beacon msg) from it
         // will be ignored by monitor. This down OSD MUST resend BOOT message so can it
@@ -342,9 +335,10 @@ private:
             const auto& pgid = entry.first;
             created_pgs.insert(pgid);
             monc->send_mon_message(new MOSDPGCreated(pgid.pgid));
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "acknowledged PG create from epoch " + std::to_string(msg->epoch));
         }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "acknowledged PG creates epoch=" + std::to_string(msg->epoch) +
+                      " count=" + std::to_string(msg->pgs.size()));
 
         msg->put();
         return true;
@@ -370,17 +364,12 @@ private:
         auto reply = ceph::make_message<MOSDMap>();
         reply->fsid = osdmap.get_fsid();
 
-        if (cur_epoch == 0 || client_epoch >= cur_epoch) {
-            // Client is already up to date (or we have no OSDMap yet).
-            reply->newest_map = cur_epoch;
-
-            AGENT_LOG(logger, ::agent::LogLevel::DEBUG,
-                      "compute agent up to date at epoch " + std::to_string(client_epoch));
-        } else {
+        reply->newest_map = cur_epoch;
+        if (client_epoch < cur_epoch) {
             // Try to build an incremental response: check whether every
             // incremental from client_epoch+1 to cur_epoch is cached.
-            bool can_incremental = true;
-            for (epoch_t e = client_epoch + 1; e <= cur_epoch; ++e) {
+            bool can_incremental = client_epoch != 0;
+            for (epoch_t e = client_epoch + 1; can_incremental && e <= cur_epoch; ++e) {
                 if (cached_incrementals.find(e) == cached_incrementals.end()) {
                     can_incremental = false;
                     break;
@@ -391,11 +380,6 @@ private:
                 for (epoch_t e = client_epoch + 1; e <= cur_epoch; ++e) {
                     reply->incremental_maps[e] = cached_incrementals[e];
                 }
-                reply->newest_map = cur_epoch;
-
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "sending incremental OSD map [" + std::to_string(client_epoch + 1) +
-                              ".." + std::to_string(cur_epoch) + "] to compute agent");
             } else {
                 // Full fallback: send the complete OSDMap encoding.
                 if (cached_full.epoch == cur_epoch && cached_full.bl.length() != 0) {
@@ -408,22 +392,16 @@ private:
                     cached_full.epoch = cur_epoch;
                     cached_full.bl = bl;
                 }
-                reply->newest_map = cur_epoch;
-
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "sending full OSD map epoch " + std::to_string(cur_epoch) +
-                              " to compute agent (client had epoch " +
-                              std::to_string(client_epoch) + ", incremental not available)");
             }
         }
 
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "sending OSDMap reply to " +
-                      req->get_connection()->get_peer_addr().ip_only_to_str() +
-                      " reply_maps=" + std::to_string(reply->maps.size()) +
-                      " reply_incremental_maps=" + std::to_string(reply->incremental_maps.size()) +
-                      " newest_map=" + std::to_string(reply->newest_map));
-        req->get_connection()->send_message2(std::move(reply));
+        const int sent = req->get_connection()->send_message2(std::move(reply));
+        if (sent < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "[OSDMAP] reply failed peer=" +
+                          req->get_connection()->get_peer_addr().get_legacy_str() +
+                          " rc=" + std::to_string(sent));
+        }
         req->put();
         return true;
     }
@@ -491,8 +469,10 @@ public:
                        std::chrono::steady_clock::now() - init_begin)
                 .count();
         };
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "initializing OSD agent");
-        AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "validating OSD agent configuration");
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[INIT] osd=" + std::to_string(config.osd_id) +
+                      " heartbeat_s=" + std::to_string(config.osd_mon_heartbeat_interval) +
+                      " boot_delay_s=" + std::to_string(config.boot_beacon_delay));
         if (config.osd_id < 0 || config.mon_host.empty() || config.osd_key.empty() ||
             config.osd_uuid.empty() || config.osd_mon_heartbeat_interval == 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
@@ -500,81 +480,55 @@ public:
             return -EINVAL;
         }
 
+        // The current ABI reserves one slot for a management IP or the shared-network marker.
+        constexpr size_t business_begin = 1;
+        entity_addrvec_t addrs;
+        if (parse_public_addrs(config.addrs, &addrs, logger) < 0 ||
+            addrs.v.size() <= business_begin ||
+            (addrs.v.front().is_blank_ip() && addrs.v.front().get_family() != AF_INET) ||
+            std::any_of(addrs.v.begin() + 1, addrs.v.end(),
+                        [](const auto& addr) { return addr.is_blank_ip(); })) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "addrs requires a management IP (or 0.0.0.0) and at least one business IP");
+            return -EINVAL;
+        }
+
         heartbeat_interval = config.osd_mon_heartbeat_interval;
         bool reconfig_rebuild = false;
         {
-            AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "acquiring OSD agent state lock");
             std::lock_guard l(state_lock);
-            AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "OSD agent state lock acquired");
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "init: initialized=" + std::to_string(initialized) +
-                          ", starting=" + std::to_string(starting) +
-                          ", reinitializing_=" + std::to_string(reinitializing_));
             if (initialized || starting) {
-                if (reinitializing_ && config_changed(config, saved_config_)) {
-                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                              "external re-config during IP switch, requesting yield");
-                    ip_switch_abort_requested_ = true;
-                    reconfig_rebuild = true;
-                } else if (reinitializing_ || !config_changed(config, saved_config_)) {
+                if (!config_changed(config, saved_config_)) {
                     AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                               "agent is already initialized: " + cpp_strerror(-EALREADY));
                     return -EALREADY;
+                }
+                reconfig_rebuild = true;
+                if (reinitializing_) {
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "external re-config during IP switch, requesting yield");
+                    ip_switch_abort_requested_ = true;
                 } else {
                     AGENT_LOG(logger, ::agent::LogLevel::INFO,
                               "init: external config changed, entering reconfig "
                               "rebuild, osd_id=" +
                                   std::to_string(config.osd_id) + ", addrs=" + config.addrs);
-                    reconfig_rebuild = true;
                 }
             } else {
                 starting = true;
                 stopping = false;
             }
         }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "init: reconfig_rebuild=" + std::to_string(reconfig_rebuild));
-        if (reconfig_rebuild) {
-            std::lock_guard rb(rebuild_mutex);
-            {
-                std::lock_guard l(state_lock);
-                ip_switch_abort_requested_ = false;
-                if (!config_changed(config, saved_config_)) { return -EALREADY; }
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "configuration changed, rebuilding OSD agent with new config");
-
-            bool was_heartbeat_running = false;
-            {
-                std::lock_guard l(state_lock);
-                was_heartbeat_running = heartbeat_running;
-            }
-            shutdown();
-            const int r = rebuild(config, false, logger);
-            if (r < 0) {
-                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                          "re-config rebuild failed: " + cpp_strerror(r));
-                return r;
-            }
-            if (was_heartbeat_running) {
-                const int hb = start_heartbeat();
-                if (hb < 0) {
-                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                              "restart heartbeat after re-config failed: " + cpp_strerror(hb));
-                }
-            }
-            return 0;
-        }
+        if (reconfig_rebuild) { return handle_config_change(config); }
 
         if (!reinitializing_) {
             saved_config_ = config;
-            current_addrs_ = config.addrs;
+            mon_source_index_ = 0;
         }
+        auto public_addrs = prepare_public_addrs(addrs, business_begin);
 
         CephInitParameters init_params(CEPH_ENTITY_TYPE_OSD);
         init_params.name.set(CEPH_ENTITY_TYPE_OSD, std::to_string(config.osd_id));
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "creating Ceph context for osd." + std::to_string(config.osd_id));
         try {
             cct = boost::intrusive_ptr<CephContext>(
                 common_preinit(init_params, CODE_ENVIRONMENT_LIBRARY, 0), false);
@@ -587,21 +541,9 @@ public:
             const int value = error.code().value();
             return value > 0 ? -value : (value < 0 ? value : -EIO);
         }
-        int r = cct->_conf.set_val("mon_host", config.mon_host);
-        if (r < 0) { return fail_init(r, "failed to configure mon_host"); }
-        r = cct->_conf.set_val("key", config.osd_key);
-        if (r < 0) { return fail_init(r, "failed to configure CephX key"); }
-        r = cct->_conf.set_val("osd_uuid", config.osd_uuid);
-        if (r < 0) { return fail_init(r, "failed to configure osd_uuid"); }
-        // bind hb source IP to get_myaddrs().front()
-        r = cct->_conf.set_val("ms_bind_before_connect", "true");
-        if (r < 0) { return fail_init(r, "failed to configure ms_bind_before_connect"); }
-        cct->_conf.apply_changes(nullptr);
+        int r = config_ceph_context(config);
+        if (r < 0) { return r; }
         common_init_finish(cct.get());
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "Ceph context initialized");
-        AGENT_LOG(
-            logger, ::agent::LogLevel::INFO,
-            "[TIMING] init: ceph context ready cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         poolctx = std::make_unique<ceph::async::io_context_pool>(
             cct->_conf.get_val<std::uint64_t>("osd_asio_thread_count"));
@@ -614,52 +556,36 @@ public:
         osdmap_check_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
 
         monc = std::make_shared<MonClient>(cct.get(), *poolctx);
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "building initial monitor map");
         r = monc->build_initial_monmap();
         if (r < 0) { return fail_init(r, "failed to build initial monmap"); }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "initial monitor map built");
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] init: monmap ready cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         const auto msg_type = cct->_conf.get_val<std::string>("ms_type");
         // Use nonce 0 so that Compute Agents connecting with the bare
         // address (no nonce) pass the handle_client_ident target_addr check.
         // A random nonce would cause the server to reject connections from
         // clients that don't know our nonce.
-        messenger.reset(
-            Messenger::create(cct.get(), msg_type, entity_name_t::OSD(config.osd_id), "kv_osd", 0));
+        messenger.reset(Messenger::create(cct.get(), msg_type, entity_name_t::OSD(config.osd_id),
+                                          "kv_osd", KV_OSD_AGENT_NONCE));
         if (!messenger) { return fail_init(-ENOMEM, "failed to create messenger"); }
-        AGENT_LOG(
-            logger, ::agent::LogLevel::INFO,
-            "[TIMING] init: messenger created cost=" + std::to_string(init_elapsed_ms()) + "ms");
-
-        entity_addrvec_t public_addrs;
-        r = parse_public_addrs(config.addrs, &public_addrs, logger);
-        if (r < 0) { return fail_init(r, "failed to parse addrs"); }
 
         // The shared Messenger prioritizes both MON traffic and OSDMap replies.
         messenger->set_socket_priority(SOCKET_PRIORITY_MIN_DELAY);
 
-        r = check_listen_port_available(public_addrs);
+        r = check_listen_port_available(business_addrs_);
         if (r < 0) { return fail_init(r, "agent listen port is already in use"); }
 
-        r = messenger->bindv(public_addrs);
+        // Listen only on business endpoints. Keep the MON source first in the
+        // advertised identity and all business endpoints available for msgr2 validation.
+        r = messenger->bindv(business_addrs_, public_addrs);
         if (r < 0) { return fail_init(r, "failed to bind messenger"); }
 
-        // 打印 bind 结果, 确认实际绑定的地址和端口
-        {
-            auto bound = messenger->get_myaddrs();
-            std::string addr_str;
-            for (size_t i = 0; i < bound.v.size(); ++i) {
-                if (i > 0) addr_str += ", ";
-                addr_str += bound.v[i].get_legacy_str();
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "messenger bound to [" + addr_str + "] config_addrs=[" + config.addrs + "]");
-            AGENT_LOG(
-                logger, ::agent::LogLevel::INFO,
-                "[TIMING] init: messenger bound cost=" + std::to_string(init_elapsed_ms()) + "ms");
-        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[NETWORK] osd=" + std::to_string(config.osd_id) +
+                      " mode=" + (addrs.v.front().is_blank_ip() ? "shared" : "split") +
+                      " config_addrs=[" + config.addrs +
+                      "] selected_mon_source=" + public_addrs.v.front().get_legacy_str() +
+                      " candidate=" + std::to_string(mon_source_index_ + 1) + "/" +
+                      std::to_string(mon_source_count_));
 
         // Allow Compute Agents (CEPH_ENTITY_TYPE_CLIENT) to connect and
         // send OSDMap requests.  stateless_server permits arbitrary
@@ -670,20 +596,12 @@ public:
             cct.get(), monc.get(), logger, config.osd_id,
             [this](epoch_t epoch, bool up) { handle_osdmap(epoch, up); });
         monc->set_messenger(messenger.get());
-        // The messenger needs both auth_client (to authenticate ourselves
-        // to peers like MON) and auth_server (to validate incoming client
-        // connections via cephx).  Without auth_server the accept side
-        // faults on the first auth_request frame, resetting the connection.
+        // MonClient handles both outbound MON CephX and inbound client AUTH_NONE.
         messenger->set_auth_client(monc.get());
         messenger->set_auth_server(monc.get());
         messenger->add_dispatcher_tail(dispatcher.get());
         messenger->start();
         messenger_started = true;
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "messenger started, listening for client connections");
-        AGENT_LOG(
-            logger, ::agent::LogLevel::INFO,
-            "[TIMING] init: messenger started cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         monc->set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD);
         // Register the dispatcher so MonClient::handle_auth_request can call
@@ -692,28 +610,19 @@ public:
         r = monc->init();
         if (r < 0) { return fail_init(r, "monclient init failed"); }
         monc_started = true;
-        AGENT_LOG(
-            logger, ::agent::LogLevel::INFO,
-            "[TIMING] init: monclient inited cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
                   "authenticating osd." + std::to_string(config.osd_id) + " (timeout " +
                       std::to_string(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS) + " seconds)");
         r = monc->authenticate(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
-        if (r < 0) { return fail_init(r, "monclient authenticate failed"); }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] init: monitor authentication completed cost=" +
-                      std::to_string(init_elapsed_ms()) + "ms");
+        if (r < 0) { return fail_init(r, "[AUTH] MON CephX authentication failed"); }
 
-        // Wait for rotating service keys so we can validate incoming client
-        // authorizers.  Without this, the first client connection may arrive
-        // before the OSD rotating keys are available, causing the auth_server
-        // to reject the authorizer and reset the connection.
+        // Preserve the OSD's CephX service-key readiness check on init and rebuild.
+        // Client AUTH_NONE does not change the OSD principal used with MON.
         r = monc->wait_auth_rotating(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
-        if (r < 0) { return fail_init(r, "failed to obtain rotating service keys from monitor"); }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] init: rotating service keys obtained cost=" +
-                      std::to_string(init_elapsed_ms()) + "ms");
+        if (r < 0) {
+            return fail_init(r, "[AUTH] failed to obtain rotating CephX service keys from MON");
+        }
 
         superblock.cluster_fsid = monc->get_fsid();
         superblock.osd_fsid = cct->_conf->osd_uuid;
@@ -742,9 +651,9 @@ public:
             timeout_down_fired_ = false;
         }
         clear_healing_state();
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "OSD agent initialized");
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] init: total cost=" + std::to_string(init_elapsed_ms()) + "ms");
+                  "[INIT] ready osd=" + std::to_string(config.osd_id) +
+                      " cost_ms=" + std::to_string(init_elapsed_ms()));
         return 0;
     }
 
@@ -867,17 +776,9 @@ public:
         // -------- 连接集群 --------
         // --------使用已认证的 monc --------
         // 查询集群中所有已存在的 OSD
-        // 打点计时: osd ls 查询集群 OSD 列表耗时
-        const auto t_osd_ls_start = std::chrono::steady_clock::now();
         ceph::bufferlist outbl;
         std::string outs;
         int32_t ret = mon_command_sync({R"({"prefix": "osd ls"})"}, &outbl, &outs);
-        const auto t_osd_ls_end = std::chrono::steady_clock::now();
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root osd ls elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         t_osd_ls_end - t_osd_ls_start)
-                                         .count()));
         if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                       "Failed to query OSD list: ret=" + std::to_string(ret) + " outs=" + outs);
@@ -892,8 +793,6 @@ public:
         const auto rootName = make_crush_root_name(kvPoolName);
         const auto ruleName = make_crush_rule_name(kvPoolName);
 
-        // 打点计时: 创建 root bucket 耗时
-        const auto t_root_start = std::chrono::steady_clock::now();
         // -------- 1. 创建 root bucket --------
         ret = mon_command_sync({std::string("{\"prefix\": \"osd crush add-bucket\", \"name\": \"") +
                                 rootName + "\", \"type\": \"root\"}"},
@@ -913,14 +812,7 @@ public:
         } else {
             AGENT_LOG(logger, ::agent::LogLevel::INFO, "CRUSH root created: " + outs);
         }
-        // 打点计时: root bucket 创建耗时
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root add-bucket elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_root_start)
-                                         .count()));
-        // 打点计时: 创建 rule 耗时
-        const auto t_rule_start = std::chrono::steady_clock::now();
+
         // -------- 2. 创建 rule 并绑定到该 root --------
         outbl.clear();
         outs.clear();
@@ -942,21 +834,9 @@ public:
         } else {
             AGENT_LOG(logger, ::agent::LogLevel::INFO, "Rule created: " + outs);
         }
-        // 打点计时: rule 创建耗时
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root rule create-simple elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_rule_start)
-                                         .count()));
-        // 打点计时: moveOsd 将 OSD 移动到 root 耗时
-        const auto t_move_start = std::chrono::steady_clock::now();
+
         // -------- 3. 将 OSD 移动到该 root --------
         ret = moveOsd(rootName, osdIdList, listSize);
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root moveOsd elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_move_start)
-                                         .count()));
         if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                       "Failed to move OSDs to CRUSH bucket: " + outs);
@@ -1048,15 +928,6 @@ public:
                 // 忽略无效 ID
             }
             item_pos = num_end;
-        }
-
-        {
-            std::string msg = "OSDs in root " + rootName + ": ";
-            for (size_t i = 0; i < osds_in_root.size(); ++i) {
-                if (i > 0) msg += ", ";
-                msg += "osd." + std::to_string(osds_in_root[i]);
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::DEBUG, msg);
         }
 
         // -------- 3. 验证入参中的 OSD 是否都属于该 root --------
@@ -1195,8 +1066,6 @@ public:
 
         ceph::bufferlist outbl;
         std::string outs;
-        // 打点计时: 创建 ceph pool 耗时
-        const auto t_pool_start = std::chrono::steady_clock::now();
         // -------- 创建 ceph pool --------
         // 命令格式: ceph osd pool create <pool> [<pg_num:int>] [<pgp_num:int>]
         // [<pool_type:replicated|erasure>] [<rule>] 创建ceph pool并绑定对应的规则
@@ -1239,12 +1108,6 @@ public:
             return ret;
         }
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "Ceph pool created: " + outs);
-        // 打点计时: ceph pool 创建耗时
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_ceph_pool pool create elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_pool_start)
-                                         .count()));
         return 0;
     }
 
@@ -1663,22 +1526,18 @@ private:
                     const auto recovered_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::steady_clock::now() - mon_disconnect_since_);
                     AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                              "MON connection recovered, was disconnected for " +
+                              "[RECOVERY] MON connection recovered, was disconnected for " +
                                   std::to_string(recovered_elapsed.count()) + "s");
                 }
                 mon_disconnect_since_ = std::chrono::steady_clock::time_point{};
             } else {
                 if (mon_disconnect_since_ == std::chrono::steady_clock::time_point{}) {
                     mon_disconnect_since_ = std::chrono::steady_clock::now();
-                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                              "MON connection lost, starting disconnect timing");
+                    AGENT_LOG(
+                        logger, ::agent::LogLevel::WARNING,
+                        "[RECOVERY] MON disconnected osd=" + std::to_string(superblock.whoami) +
+                            " bound=[" + format_addrs(boot_addrs) + "]");
                 }
-                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - mon_disconnect_since_);
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "MON disconnected, already " + std::to_string(elapsed.count()) +
-                              "s (threshold " + std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) +
-                              "s)");
                 need_heal = true;
             }
         }
@@ -1691,36 +1550,88 @@ private:
         arm_mon_watch();
     }
 
-    // 将当前 addrs 字符串中的第一个 IP 移到末尾, 使第二个 IP 成为第一个.
-    // 返回 false 表示没有可切换的 IP  (列表长度 < 2).
-    bool rotate_addrs()
+    int config_ceph_context(const KVAgentConfig& config)
     {
-        std::vector<std::string> ips;
-        size_t begin = 0;
-        while (begin < current_addrs_.size()) {
-            const auto comma = current_addrs_.find(',', begin);
-            ips.push_back(current_addrs_.substr(begin, comma - begin));
-            if (comma == std::string::npos) { break; }
-            begin = comma + 1;
-        }
-        if (ips.size() < 2) {
-            AGENT_LOG(
-                logger, ::agent::LogLevel::WARNING,
-                "cannot switch DPU IP: only " + std::to_string(ips.size()) + " addr(s) configured");
-            return false;
-        }
-        const std::string first = ips.front();
-        ips.erase(ips.begin());
-        ips.push_back(first);
-        std::string new_addrs;
-        for (size_t i = 0; i < ips.size(); ++i) {
-            if (i > 0) { new_addrs += ","; }
-            new_addrs += ips[i];
+        int r = cct->_conf.set_val("mon_host", config.mon_host);
+        if (r < 0) { return fail_init(r, "failed to configure mon_host"); }
+        r = cct->_conf.set_val("key", config.osd_key);
+        if (r < 0) { return fail_init(r, "failed to configure CephX key"); }
+        r = cct->_conf.set_val("osd_uuid", config.osd_uuid);
+        if (r < 0) { return fail_init(r, "failed to configure osd_uuid"); }
+        // bind hb source IP to get_myaddrs().front()
+        r = cct->_conf.set_val("ms_bind_before_connect", "true");
+        if (r < 0) { return fail_init(r, "failed to configure ms_bind_before_connect"); }
+        // AuthRegistry gives legacy auth_supported precedence over per-peer settings.
+        r = cct->_conf.set_val("auth_supported", "");
+        if (r < 0) { return fail_init(r, "failed to clear auth_supported"); }
+        r = cct->_conf.set_val("auth_cluster_required", "cephx");
+        if (r < 0) { return fail_init(r, "failed to require CephX for MON"); }
+        r = cct->_conf.set_val("auth_service_required", "none");
+        if (r < 0) { return fail_init(r, "failed to configure AUTH_NONE for view clients"); }
+        cct->_conf.apply_changes(nullptr);
+        return 0;
+    }
+
+    entity_addrvec_t prepare_public_addrs(const entity_addrvec_t& addrs, size_t business_begin)
+    {
+        // Keep advertised business endpoints independent of MON source rotation.
+        const auto business = addrs.v.begin() + business_begin;
+        business_addrs_.v.assign(business, addrs.v.end());
+        for (auto& addr : business_addrs_.v) { addr.set_nonce(KV_OSD_AGENT_NONCE); }
+
+        // Only shared networks allow MON heartbeats to use business addresses.
+        const bool shared_network = addrs.v.front().is_blank_ip();
+        entity_addrvec_t public_addrs;
+        public_addrs.v.assign(shared_network ? business : addrs.v.begin(), addrs.v.end());
+        mon_source_count_ = shared_network ? public_addrs.v.size() : business_begin;
+        std::rotate(public_addrs.v.begin(), public_addrs.v.begin() + mon_source_index_,
+                    public_addrs.v.begin() + mon_source_count_);
+        return public_addrs;
+    }
+
+    bool rotate_mon_source()
+    {
+        if (mon_source_count_ < 2) { return false; }
+        mon_source_index_ = (mon_source_index_ + 1) % mon_source_count_;
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "[RECOVERY] rotating MON source candidate=" + std::to_string(mon_source_index_ + 1) +
+                "/" + std::to_string(mon_source_count_));
+        return true;
+    }
+
+    // Enter without state_lock: an IP switch may hold rebuild_mutex and need state_lock.
+    int handle_config_change(const KVAgentConfig& config)
+    {
+        std::lock_guard rb(rebuild_mutex);
+        {
+            std::lock_guard l(state_lock);
+            ip_switch_abort_requested_ = false;
+            if (!config_changed(config, saved_config_)) { return -EALREADY; }
         }
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "rotating DPU addrs: " + current_addrs_ + " -> " + new_addrs);
-        current_addrs_ = new_addrs;
-        return true;
+                  "configuration changed, rebuilding OSD agent with new config");
+
+        bool was_heartbeat_running = false;
+        {
+            std::lock_guard l(state_lock);
+            was_heartbeat_running = heartbeat_running;
+        }
+        shutdown();
+        const int r = rebuild(config, false, logger);
+        if (r < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "re-config rebuild failed: " + cpp_strerror(r));
+            return r;
+        }
+        if (was_heartbeat_running) {
+            const int hb = start_heartbeat();
+            if (hb < 0) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "restart heartbeat after re-config failed: " + cpp_strerror(hb));
+            }
+        }
+        return 0;
     }
 
     static bool config_changed(const KVAgentConfig& a, const KVAgentConfig& b)
@@ -1742,14 +1653,7 @@ private:
         return r;
     }
 
-    // 销毁 messenger/monc 等通信层, 用新顺序 addrs 重新走 BOOT 流程.
-    // 重新 init 时 bindv(新顺序 addrs) -> _finish_bind -> set_myaddrs(新顺序),
-    // 因此出站心跳源 IP (get_myaddrs().front()) 与 client_ident 上报顺序
-    // 都会切换到新 IP, MON 更新 osdmap 后 client agent 自动连新 IP.
-    // 调用前 current_addrs_ 必须已被 rotate 为新顺序 (见 handle_mon_watch).
-    // init() 是单次尝试 (失败返回错误码), 此处循环尝试每个候选 IP 直到成功:
-    // 首个候选 IP 认证超时失败后 rotate 到下一个 IP 重新 init, 所有 IP 都
-    // 不可达时也按心跳间隔轮询等待, 待 MON 恢复后自动建立连接.
+    // Rebuild with the selected MON source first, without reordering business endpoints.
     void restart_for_ip_switch(bool from_init_failure)
     {
         // 保存当前 logger 引用 (shutdown 后仍有效, logger 由外部持有)
@@ -1763,14 +1667,9 @@ private:
             self_healing_ = false;
         };
         const KVAgentConfig original_cfg = saved_config_;
-        // 重建配置: 仅替换 addrs 为当前顺序 (首个 IP 为候选心跳 IP)
-        KVAgentConfig cfg = original_cfg;
-
-        // 当前第一个 IP 已断链 (触发本次切换), 先 rotate 把它移到末尾,
-        // 让下一个 IP 成为候选, 然后循环尝试直到成功.
-        if (!rotate_addrs()) {
+        if (!rotate_mon_source()) {
             AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
-                      "no alternate DPU IP to switch to, retrying same addrs");
+                      "[RECOVERY] no alternate MON source, retrying current address");
         }
 
         while (true) {
@@ -1790,8 +1689,6 @@ private:
                 end_self_healing();
                 return;
             }
-            cfg.addrs = current_addrs_;
-
             bool give_up = false;
             {
                 std::lock_guard l(state_lock);
@@ -1839,18 +1736,12 @@ private:
                 }
 
                 shutdown();
-                AGENT_LOG(
-                    saved_logger, ::agent::LogLevel::INFO,
-                    "IP switch: comm layer torn down, rebuilding with addrs " + current_addrs_);
-                const int r = rebuild(cfg, true, saved_logger);
+                const int r = rebuild(original_cfg, true, saved_logger);
 
                 if (r < 0) {
                     AGENT_LOG(saved_logger, ::agent::LogLevel::ERROR,
-                              "re-init with addrs " + current_addrs_ +
-                                  " failed: " + cpp_strerror(r) + ", rotating to next IP");
-                    // 多 IP 时已 rotate 到下一个候选; 单 IP 时 rotate 返回 false, 但
-                    // 仍按重试间隔等待 MON 恢复后重试, 保证 agent 不会进入死状态.
-                    rotate_addrs();
+                              "re-init failed: " + cpp_strerror(r) + ", retrying MON connection");
+                    rotate_mon_source();
                     const int retrySec = from_init_failure ? INIT_RETRY_INTERVAL_SEC
                                                            : std::max(1, heartbeat_interval);
                     for (int slept = 0; slept < retrySec; ++slept) {
@@ -1969,7 +1860,8 @@ private:
             {
                 std::lock_guard l(state_lock);
                 saved_config_ = KVAgentConfig{};
-                current_addrs_.clear();
+                mon_source_index_ = 0;
+                mon_source_count_ = 0;
                 cb = timeout_down_cb_;
             }
         }
@@ -2026,28 +1918,22 @@ private:
         // - sb.current_epoch: MON send_latest 的起始 epoch, 用于回推增量 OSDMap.
         superblock.current_epoch = osdmap_epoch;
 
-        auto boot = new MOSDBoot(superblock, osdmap_epoch, 0, boot_addrs, boot_addrs, boot_addrs,
-                                 CEPH_FEATURES_ALL);
+        // Advertise business endpoints separately in cluster_addrs for Compute Agents.
+        auto boot = new MOSDBoot(superblock, osdmap_epoch, 0, boot_addrs, boot_addrs,
+                                 business_addrs_, CEPH_FEATURES_ALL);
         boot->metadata["kv_node"] = "true";
         boot->metadata["agent"] = "kv-osd";
         boot->metadata["osd_id"] = std::to_string(superblock.whoami);
 
-        // 打印上报给 MON 的 boot_addrs, 确认 OSDMap 中的地址与实际 bind 地址一致
-        {
-            std::string addr_str;
-            for (size_t i = 0; i < boot_addrs.v.size(); ++i) {
-                if (i > 0) addr_str += ", ";
-                addr_str += boot_addrs.v[i].get_legacy_str();
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "send_boot: osd_id=" + std::to_string(superblock.whoami) + " epoch=" +
-                          std::to_string(osdmap_epoch) + " boot_addrs=[" + addr_str + "]");
-        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[BOOT] osd=" + std::to_string(superblock.whoami) +
+                      " epoch=" + std::to_string(osdmap_epoch) +
+                      " boot_addrs=[" + format_addrs(boot_addrs) + "] cluster_addrs=[" +
+                      format_addrs(boot->cluster_addrs) + "]");
 
         monc->send_mon_message(boot);
         state = AgentState::BOOT_SENT;
         awaiting_first_boot_ = false;
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "sent OSD boot message");
 
         if (current_retry_delay.count() == 0) {
             current_retry_delay = std::chrono::seconds(BOOT_RETRY_DELAY);
@@ -2111,6 +1997,10 @@ private:
                 if (up) {
                     // BOOT_SENT + up=true -> ACTIVE
                     state = AgentState::ACTIVE;
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "[STATE] BOOT_SENT->ACTIVE reason=mon_up osd=" +
+                                  std::to_string(superblock.whoami) +
+                                  " epoch=" + std::to_string(epoch));
                     // cancel retry 定时器 (expires_after 自动取消旧 pending)
                     // 重置退避
                     current_retry_delay = std::chrono::seconds{0};
@@ -2126,6 +2016,10 @@ private:
                     // ACTIVE + up=true -> 维持 ACTIVE, epoch 已更新
                 } else {
                     // ACTIVE + up=false -> DOWN
+                    AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                              "[STATE] ACTIVE->DOWN reason=mon_down osd=" +
+                                  std::to_string(superblock.whoami) +
+                                  " epoch=" + std::to_string(epoch));
                     demote_to_down();
                 }
                 break;
@@ -2664,6 +2558,7 @@ private:
     std::unique_ptr<boost::asio::steady_timer> heartbeat_timer;
     OSDSuperblock superblock;
     entity_addrvec_t boot_addrs;
+    entity_addrvec_t business_addrs_;
 
     mutable std::mutex state_lock;
     std::mutex shutdown_lock;
@@ -2705,13 +2600,14 @@ private:
     KVAgentTimeoutDownCb timeout_down_cb_ = nullptr;
 
     // ---- DPU IP 切换 feature 状态 ----
-    KVAgentConfig saved_config_;                                 // init时保存的完整配置副本
-    std::string current_addrs_;                                  // 当前 addrs 字符串 (可被 rotate)
+    KVAgentConfig saved_config_;  // Configuration before source rotation.
+    size_t mon_source_index_ = 0;
+    size_t mon_source_count_ = 0;
     std::unique_ptr<boost::asio::steady_timer> mon_watch_timer;  // MON断链监控定时器
     std::unique_ptr<boost::asio::steady_timer> osdmap_check_timer;
     bool mon_was_connected_ = false;                             // 上一次 monc->is_connected() 结果
     std::chrono::steady_clock::time_point mon_disconnect_since_{};
-    bool reinitializing_ = false;  // 是否处于重新 init 流程 (保留 current_addrs_)
+    bool reinitializing_ = false;  // Preserve the selected MON source while rebuilding.
     bool ip_switch_abort_requested_ = false;
     std::mutex rebuild_mutex;
 };

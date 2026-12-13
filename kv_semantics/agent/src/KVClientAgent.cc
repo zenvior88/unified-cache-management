@@ -31,9 +31,7 @@ KVClientAgent& KVClientAgent::operator=(KVClientAgent&&) noexcept = default;
 int KVClientAgent::init(const KVClientAgentConfig& config, const char* log_dir)
 {
     if (!private_impl || !private_impl->impl) { return -ENOMEM; }
-    if (config.mon_host.empty() || config.client_name.empty() || config.client_key.empty()) {
-        return -EINVAL;
-    }
+    if (config.dpu_seed_addrs.empty() || config.expected_fsid.empty()) { return -EINVAL; }
 
     int r = private_impl->logger.init(log_dir, "kv_client_agent");
     if (r < 0) { return r; }

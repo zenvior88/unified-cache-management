@@ -27,7 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KV_CLIENT_AGENT_ABI_VERSION 1U
+#define KV_CLIENT_AGENT_ABI_VERSION 2U
 
 // Stable status codes for the C boundary. Positive values leave zero available
 // for success and avoid mixing this ABI with process exit codes.
@@ -39,8 +39,8 @@
 #define KV_CLIENT_AGENT_TIMEOUT 5
 #define KV_CLIENT_AGENT_INTERNAL_ERROR 6
 
-// ABI v1 is built as a Linux/POSIX shared library and loaded with dlopen.
-// Windows/MSVC consumers are outside the v1 contract; the fallback definition
+// The agent is built as a Linux/POSIX shared library and loaded with dlopen.
+// Windows/MSVC consumers are outside the ABI contract; the fallback definition
 // only keeps this header parseable on other toolchains.
 #if defined(__GNUC__)
 #define KV_CLIENT_AGENT_EXPORT __attribute__((visibility("default")))
@@ -55,14 +55,10 @@ extern "C" {
 typedef struct kv_client_agent_handle kv_client_agent_handle;
 
 typedef struct kv_client_agent_config {
-    const char* mon_host;
-    const char* client_name;
-    // Raw CephX secret. The M800 master parses keyring files before crossing
-    // this ABI; paths are not accepted here.
-    const char* client_key;
+    const char* dpu_seed_addrs;  // Comma-separated msgr2 business addresses.
+    const char* expected_fsid;
     const char* log_dir;
-    // Values are seconds; M800ViewServerConfig stores milliseconds, so
-    // callers must convert explicitly. Zero selects the agent default.
+    // Seconds; zero selects the agent default.
     int32_t view_refresh_interval;
     int32_t view_fetch_timeout;
 } kv_client_agent_config;

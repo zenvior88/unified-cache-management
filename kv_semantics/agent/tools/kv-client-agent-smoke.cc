@@ -67,15 +67,12 @@ void print_nodes(const char* label, const std::vector<agent::KVClientNodeView>& 
 
 int main(int argc, const char** argv)
 {
-    const char* mon_host = get_arg(argc, argv, "--mon-host");
-    const char* client_name = get_arg(argc, argv, "--client-name");
-    const char* client_key = get_arg(argc, argv, "--client-key");
+    const char* dpu_seeds = get_arg(argc, argv, "--dpu-seeds");
+    const char* expected_fsid = get_arg(argc, argv, "--expected-fsid");
     agent::KVClientAgentConfig config{
-        .mon_host = mon_host ? mon_host : "",
-        .client_name = client_name ? client_name : "",
-        .client_key = client_key ? client_key : "",
-        .view_refresh_interval = 0,  // 使用默认值 KV_VIEW_REFRESH_INTERVAL_DEFAULT
-        .view_fetch_timeout = 0,     // 使用默认值 KV_VIEW_FETCH_TIMEOUT_DEFAULT
+        .dpu_seed_addrs = dpu_seeds ? dpu_seeds : "",
+        .expected_fsid = expected_fsid ? expected_fsid : "",
+        .view_refresh_interval = 1,  // Retry promptly if the DPU has not received its first map.
     };
     const char* log_dir = get_arg(argc, argv, "--log-dir");
     const char* wait_arg = get_arg(argc, argv, "--wait");
@@ -88,12 +85,12 @@ int main(int argc, const char** argv)
     const char* down_in_ns = get_arg(argc, argv, "--get-down-in-by-ns");
     const char* up_out_ns = get_arg(argc, argv, "--get-up-out-by-ns");
     const char* down_out_ns = get_arg(argc, argv, "--get-down-out-by-ns");
-    unsigned wait_seconds = wait_arg ? std::strtoul(wait_arg, nullptr, 10) : 2;
-    if (config.mon_host.empty() || config.client_name.empty() || config.client_key.empty() ||
+    const auto wait_seconds = wait_arg ? std::strtoul(wait_arg, nullptr, 10) : 30UL;
+    if (config.dpu_seed_addrs.empty() || config.expected_fsid.empty() ||
         (has_flag(argc, argv, "--expect-in-osds") && (!get_in_ns || !expected_in))) {
-        std::cerr << "usage: kv-client-agent-smoke --mon-host <hosts> "
-                     "--client-name <client.name> --client-key <cephx-key> "
-                     "[--log-dir <directory>] [--wait <seconds>] "
+        std::cerr << "usage: kv-client-agent-smoke "
+                     "--dpu-seeds <business-addresses> --expected-fsid <uuid> "
+                     "[--log-dir <directory>] [--wait <seconds; default 30>] "
                      "[--ns <kvns-name>] [--get-in] "
                      "[--get-in-by-ns <kvns-name> [--expect-in-osds <0,1,...|none>]] "
                      "[--get-all-ns] "
@@ -107,7 +104,16 @@ int main(int argc, const char** argv)
     int32_t result = client.init(config, log_dir);
     if (result == 0) { result = client.start(); }
     if (result == 0) {
-        std::this_thread::sleep_for(std::chrono::seconds(wait_seconds));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_seconds);
+        while (client.get_epoch() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        const auto epoch = client.get_epoch();
+        if (epoch == 0) {
+            std::cerr << "Timed out waiting for an OSDMap from DPU seeds: " << dpu_seeds << '\n';
+            return EXIT_FAILURE;
+        }
+        std::cout << "OSDMap epoch=" << epoch << '\n';
         const auto nodes = client.get_view();
         for (const auto& node : nodes) {
             std::cout << "osd." << node.osd_id;
@@ -154,10 +160,6 @@ int main(int argc, const char** argv)
 
         // get_in_by_ns: 按 ns 查询 in 状态 OSD
         if (get_in_ns) {
-            if (expected_in && client.get_epoch() == 0) {
-                std::cerr << "No OSDMap received; increase --wait\n";
-                return EXIT_FAILURE;
-            }
             std::cout << "--- get_in_by_ns: " << get_in_ns << " ---" << std::endl;
             auto in_ns_nodes = client.get_in_by_ns(get_in_ns);
             if (in_ns_nodes.empty()) {
