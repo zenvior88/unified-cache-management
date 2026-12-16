@@ -1,0 +1,42 @@
+name: KV OSD Agent Smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-semantics-validation]
+    paths:
+      - '.github/workflows/kv-osd-smoke.yml'
+      - 'kv_semantics/agent/**'
+      - 'kv_semantics/scripts/build-kv-agent.sh'
+      - 'kv_semantics/scripts/run-kv-agent-smoke.sh'
+      - "kv_semantics/scripts/ceph/ceph-cluster-ops.sh"
+      - "kv_semantics/scripts/ceph/run-with-ceph-mon.sh"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:5f2c04bd79801bbed524242734f1ea1013eaa5d9de3234fdc0c81cac0e31cdb8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Login and pull image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          time docker pull "${IMAGE}"
+
+      - name: Build Agent and run smoke
+        run: |
+          docker run --rm --network none \
+            -v "${GITHUB_WORKSPACE}:/work:ro" -w /work \
+            "${IMAGE}" bash -ec '
+              kv_semantics/scripts/build-kv-agent.sh /tmp/agent-build
+              kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent-build
+            '
