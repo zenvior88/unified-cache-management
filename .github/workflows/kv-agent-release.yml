@@ -1,0 +1,115 @@
+name: Package KV Agent shared libraries
+
+on:
+  push:
+    tags:
+      - 'kv-agent-v*'
+      - 'kv-agent-all-v*'
+      - 'kv-agent-check-*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.event.created && !github.event.deleted
+    outputs:
+      release_name: ${{ steps.tag.outputs.release_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(startsWith(github.ref_name, 'kv-agent-v') && '["amd64"]' || '["amd64","arm64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      AMD64: sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+      ARM64: sha256:ffd75045a0daa72fa395e4b11e6263b5cb34fc29dac9057fe8cf2e0be3e7a7b6
+    steps:
+      - name: Validate release or rehearsal tag
+        id: tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^kv-agent-((all-)?v[0-9]+\.[0-9]+\.[0-9]+|check-[a-z0-9-]+)$ ]]
+          echo "release_name=${GITHUB_REF_NAME/#kv-agent-all-v/kv-agent-v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build, test and package the two libraries
+        env:
+          RELEASE_NAME: ${{ steps.tag.outputs.release_name }}
+        run: |
+          digest=$AMD64
+          if [[ "$ARCH" == arm64 ]]; then digest=$ARM64; fi
+          image="ghcr.io/zenvior88/kv-ceph-dev@$digest"
+          docker pull "$image"
+          test "$(docker image inspect "$image" --format '{{.Architecture}}')" = "$ARCH"
+          mkdir "$RUNNER_TEMP/libs"
+          docker run --rm -i --network none -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/libs:/out" \
+            "$image" bash -euo pipefail <<'SCRIPT'
+          cmake -S kv_semantics/agent -B /tmp/agent -DCMAKE_BUILD_TYPE=Release \
+            -DKV_AGENT_BUILD_SHARED=ON -DCEPH_SOURCE_DIR=/ceph -DCEPH_BUILD_DIR=/ceph/build
+          cmake --build /tmp/agent --parallel 4 --target kv_agent
+          if [[ -x kv_semantics/scripts/run-kv-agent-smoke.sh ]]; then
+            cmake --build /tmp/agent --parallel 4 --target kv-osd-agent-smoke kv-osdmap-pull-smoke
+            kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent
+          fi
+          cp -L /tmp/agent/lib/{libkv_agent.so,libceph-common.so.2} /out/
+          cd /out
+          strip --strip-unneeded libkv_agent.so
+          unset LD_LIBRARY_PATH
+          ldd /out/libkv_agent.so
+          python3 - <<'PY'
+          import ctypes
+          from pathlib import Path
+          agent = ctypes.CDLL("/out/libkv_agent.so")
+          print("Agent ABI", agent.kv_agent_get_abi_version())
+          paths = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                   if "libceph-common.so" in line}
+          if paths != {"/out/libceph-common.so.2"}:
+              raise SystemExit(f"Unexpected Ceph library paths: {paths}")
+          PY
+          SCRIPT
+          mkdir dist
+          cd dist
+          archive="$RELEASE_NAME-linux-$ARCH.tar.gz"
+          tar -C "$RUNNER_TEMP/libs" -czf "$archive" libkv_agent.so libceph-common.so.2
+          sha256sum "$archive" > "$archive.sha256"
+          tar -tzvf "$archive"
+          echo "Built $archive from $GITHUB_SHA with $image" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kv-agent-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: package
+    if: "!startsWith(github.ref_name, 'kv-agent-check-')"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kv-agent-*
+          merge-multiple: true
+          path: dist
+      - name: Verify packages and create an unpublished draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NAME: ${{ needs.package.outputs.release_name }}
+        run: |
+          sha256sum -c "$RELEASE_NAME-linux-amd64.tar.gz.sha256"
+          if [[ "$GITHUB_REF_NAME" == kv-agent-all-* ]]; then
+            sha256sum -c "$RELEASE_NAME-linux-arm64.tar.gz.sha256"
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --latest=false --title "$RELEASE_NAME" \
+            --notes "KV Agent $GITHUB_SHA with Ceph Tentacle 20.2.5. Extract both libraries into the same directory." \
+            ./*.tar.gz ./*.sha256
