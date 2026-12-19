@@ -1,0 +1,52 @@
+name: Build KV Ceph SDK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-ceph-sdk]
+    paths:
+      - '.github/workflows/kv-ceph-slim.yml'
+      - 'kv_semantics/ci/ceph/**'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  sdk:
+    # Creating the maintenance branch must not overwrite the published tag.
+    if: github.event.created != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kv-ceph-dev:tentacle-20.2.5-slim
+      SOURCE: ghcr.io/zenvior88/kv-ceph-dev@sha256:5f2c04bd79801bbed524242734f1ea1013eaa5d9de3234fdc0c81cac0e31cdb8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build the SDK from the pinned Ceph toolchain
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --progress=plain --build-arg SOURCE="$SOURCE" -t "$IMAGE" kv_semantics/ci/ceph
+          bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+          echo "SDK uncompressed size: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( bytes < 3000000000 ))
+
+      - name: Verify offline builds, smoke and control-plane tests
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMAGE" bash -ec '
+            kv_semantics/scripts/build-kv-agent.sh /tmp/agent
+            kv_semantics/scripts/build-kv-simulator.sh /tmp/agent /tmp/sim
+            ctest --test-dir /tmp/sim --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
+            kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent
+            kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent /tmp/sim
+          '
+
+      - name: Publish validated slim image
+        run: |
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE" --raw > "$RUNNER_TEMP/manifest.json"
+          jq -er '"Compressed SDK layers: \([.layers[].size] | add) bytes"' "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$IMAGE"

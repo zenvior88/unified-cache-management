@@ -1,0 +1,80 @@
+name: Build standby KV Ceph SDK (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-ceph-sdk]
+    paths:
+      - 'kv_semantics/ci/ceph-arm64/**'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: kv-ceph-sdk-arm64
+
+jobs:
+  sdk:
+    if: github.event.created != true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    env:
+      TOOLCHAIN: kv-ceph-toolchain:tentacle-20.2.5-arm64
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kv-ceph-dev:tentacle-20.2.5-slim-arm64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Save before packaging so a failed SDK build still leaves a usable image.
+      - name: Restore temporary Ceph image
+        id: toolchain
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/ceph-arm64.tar
+          key: ceph-arm64-v1-${{ hashFiles('kv_semantics/ci/ceph-arm64/Dockerfile', 'kv_semantics/ci/ceph-arm64/build.sh') }}
+
+      - name: Compile Ceph on a cache miss
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          test "$(uname -m)" = aarch64
+          docker build --progress=plain -t "$TOOLCHAIN" kv_semantics/ci/ceph-arm64
+          docker save -o "$RUNNER_TEMP/ceph-arm64.tar" "$TOOLCHAIN"
+
+      - name: Cache the temporary image before slimming
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/ceph-arm64.tar
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Load cached Ceph image
+        if: steps.toolchain.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/ceph-arm64.tar"
+
+      - name: Export only the slim SDK
+        run: |
+          docker build --progress=plain --build-arg SOURCE="$TOOLCHAIN" -t "$IMAGE" kv_semantics/ci/ceph
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = arm64
+          bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+          echo "SDK uncompressed size: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( bytes < 3000000000 ))
+
+      - name: Verify offline builds, smoke and control-plane tests
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMAGE" bash -ec '
+            kv_semantics/scripts/build-kv-agent.sh /tmp/agent
+            kv_semantics/scripts/build-kv-simulator.sh /tmp/agent /tmp/sim
+            ctest --test-dir /tmp/sim --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
+            kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent
+            kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent /tmp/sim
+          '
+
+      - name: Publish validated slim image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE" --raw > "$RUNNER_TEMP/manifest.json"
+          jq -er '"Compressed SDK layers: \([.layers[].size] | add) bytes"' "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$IMAGE"

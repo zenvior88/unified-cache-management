@@ -1,0 +1,63 @@
+name: Inspect KV Agent shared library requirements and memory
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-ceph-sdk]
+    paths: ['.github/workflows/kv-ceph-abi.yml', 'kv_semantics/ci/measure-agent-memory.py']
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  inspect:
+    if: github.event.created != true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            digest: sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            digest: sha256:ffd75045a0daa72fa395e4b11e6263b5cb34fc29dac9057fe8cf2e0be3e7a7b6
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/zenvior88/kv-ceph-dev@${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build Agent and inspect ELF version requirements
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE"
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = "${{ matrix.arch }}"
+          docker run --rm -i --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMAGE" bash -euo pipefail <<'SCRIPT' | tee "$RUNNER_TEMP/abi.log"
+          lib=/ceph/build/lib/libceph-common.so.2
+          ls -lhL "$lib"
+          stat -Lc 'File: %n %s bytes' "$lib"
+          readelf -SW "$lib" | grep -E '\.(debug_info|debug_line|symtab) ' || echo "No debug_info, debug_line or symtab sections"
+          kv_semantics/scripts/build-kv-agent.sh /tmp/agent
+          echo "Runtime: $(getconf GNU_LIBC_VERSION) ($(uname -m))"
+          cd /tmp/agent/lib
+          for lib in libkv_agent.so libceph-common.so.2; do
+            # Only inspect imported symbols, not the library's own exports.
+            readelf --dyn-syms --wide "$lib" | awk '$7 == "UND" {print $8}' > /tmp/imports
+            grep -oE '@(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' /tmp/imports | cut -c2- | sort -Vu > /tmp/versions
+            for abi in GLIBC GLIBCXX CXXABI; do
+              highest=$(grep "^${abi}_" /tmp/versions | tail -1) || continue
+              echo "Requirement: $lib $highest"
+              grep -F "@$highest" /tmp/imports | head -5 || true
+            done
+            grep -q '^GLIBC_' /tmp/versions
+            ldd "$lib"
+          done
+          cd /work
+          python3 kv_semantics/ci/measure-agent-memory.py
+          SCRIPT
+          grep -E '^(File|Runtime|Requirement|Memory):' "$RUNNER_TEMP/abi.log" >> "$GITHUB_STEP_SUMMARY"

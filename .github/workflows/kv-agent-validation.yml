@@ -1,0 +1,91 @@
+name: KV Agent Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-semantics-validation]
+    paths:
+      - '.github/workflows/kv-agent-validation.yml'
+      - 'kv_semantics/agent/**'
+      - 'kv_semantics/scripts/**'
+      - 'kv_semantics/tests/agent/**'
+      - 'kv_semantics/tests/simulator/**'
+      - 'kv_semantics/tests/fake_agent/simulator_fake_agent.cc'
+
+concurrency:
+  group: kv-agent-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pull Ceph development image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE"
+          mkdir -p "$RUNNER_TEMP/kv-build"
+
+      - name: Check Ceph image
+        run: |
+          docker run --rm --network none "$IMAGE" bash -ec '
+            export PATH="${CEPH_BUILD_DIR:-${CEPH_SOURCE_DIR:-/ceph}/build}/bin:$PATH"
+            for tool in cmake ctest jq timeout ceph ceph-mon monmaptool ceph-authtool; do
+              command -v "$tool" || { echo "Missing $tool in Ceph image" >&2; exit 1; }
+            done
+            cmake --version
+          '
+
+      - name: Build Agent and smoke tools
+        id: agent
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Build simulator and control-plane tests
+        id: simulator
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+
+      - name: Run simulator unit tests
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" ctest --test-dir /build/simulator \
+              --no-tests=error --output-on-failure -R '^kv_cluster_simulator_test$'
+
+      - name: Run OSD Agent and OSDMap pull smoke
+        if: ${{ !cancelled() && steps.agent.outcome == 'success' }}
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/run-kv-agent-smoke.sh /build/agent
+
+      - name: Run Agent control-plane tests
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator
