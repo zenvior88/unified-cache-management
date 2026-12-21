@@ -23,8 +23,8 @@ jobs:
     timeout-minutes: 30
     env:
       ARCH: ${{ matrix.arch }}
-      AMD64: sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
-      ARM64: sha256:ffd75045a0daa72fa395e4b11e6263b5cb34fc29dac9057fe8cf2e0be3e7a7b6
+      AMD64: sha256:fbea086ee9ea150f899cbe8e3d62dcac4d5fb58b8ec8ee74a550dbcc0585dd6f
+      ARM64: sha256:4378615230308537bf8e4c1f6a6afff63fa088792dc143caf546191c6ee7c26c
     steps:
       - name: Validate release or rehearsal tag
         id: tag
@@ -58,7 +58,9 @@ jobs:
           fi
           cp -L /tmp/agent/lib/{libkv_agent.so,libceph-common.so.2} /out/
           cd /out
-          strip --strip-unneeded libkv_agent.so
+          for lib in libkv_agent.so libceph-common.so.2; do
+            readelf -SW "$lib" | grep -q '\.symtab' || { echo "$lib lost its symbols" >&2; exit 1; }
+          done
           unset LD_LIBRARY_PATH
           ldd /out/libkv_agent.so
           python3 - <<'PY'
