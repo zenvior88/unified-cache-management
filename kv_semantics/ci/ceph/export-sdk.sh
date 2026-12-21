@@ -61,6 +61,14 @@ while read -r lib; do
         cp -L --parents "${lib#/}" "$out"
     fi
 done
-find "$out/ceph/build/lib" "$out/usr/local/lib" -type f -name '*.so*' -exec strip --strip-unneeded {} +
+# Release images keep symbols in the delivered Ceph runtime library while
+# still stripping every other shared object and tool.
+find "$out/ceph/build/lib" "$out/usr/local/lib" -type f -name '*.so*' | while read -r lib; do
+    if [[ ${KEEP_DELIVERED_SYMBOLS:-0} == 1 &&
+          "$lib" == "$out/ceph/build/lib/libceph-common.so.2" ]]; then
+        continue
+    fi
+    strip --strip-unneeded "$lib"
+done
 strip --strip-unneeded "$out"/ceph/build/bin/{ceph-mon,ceph-authtool,monmaptool}
 du -sh "$out"/*

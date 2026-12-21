@@ -1,7 +1,9 @@
 ARG SOURCE
+ARG KEEP_DELIVERED_SYMBOLS=0
 FROM ${SOURCE} AS builder
+ARG KEEP_DELIVERED_SYMBOLS
 COPY export-sdk.sh /tmp/export-sdk.sh
-RUN bash /tmp/export-sdk.sh
+RUN KEEP_DELIVERED_SYMBOLS=${KEEP_DELIVERED_SYMBOLS} bash /tmp/export-sdk.sh
 
 # Same distribution and Python ABI as the pinned development image.
 FROM ubuntu:22.04

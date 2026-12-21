@@ -28,6 +28,20 @@ For a local one-shot build on Linux ARM64 with Docker Buildx, run from here:
 docker buildx bake -f ceph-arm64/docker-bake.hcl --load sdk
 ```
 
+## Release images
+
+Release images use the same slim SDK layout but keep symbols in the delivered
+`libceph-common.so.2`; every other shared object and tool is still stripped.
+They are built manually from the maintenance branch with the
+`Build KV Ceph Release SDKs` workflow:
+
+- `ghcr.io/zenvior88/kv-ceph-dev:tentacle-20.2.5-release-amd64`
+- `ghcr.io/zenvior88/kv-ceph-dev:tentacle-20.2.5-release-arm64`
+
+The amd64 image is exported from the pinned full Ceph image; the arm64 image
+reuses the cached ARM64 toolchain image and rebuilds Ceph only on a cache miss.
+The internal `-slim` and `-slim-arm64` images remain unchanged for fast tests.
+
 ## Checking shared libraries
 
 The `kv-ceph-abi.yml` workflow builds the Agent offline on both architectures

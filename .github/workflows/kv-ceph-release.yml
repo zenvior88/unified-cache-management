@@ -1,0 +1,128 @@
+name: Build KV Ceph Release SDKs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  amd64:
+    name: release sdk amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kv-ceph-dev:tentacle-20.2.5-release-amd64
+      SOURCE: ghcr.io/zenvior88/kv-ceph-dev@sha256:5f2c04bd79801bbed524242734f1ea1013eaa5d9de3234fdc0c81cac0e31cdb8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build release SDK from the pinned Ceph toolchain
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$SOURCE"
+          docker build --progress=plain \
+            --build-arg SOURCE="$SOURCE" \
+            --build-arg KEEP_DELIVERED_SYMBOLS=1 \
+            -t "$IMAGE" kv_semantics/ci/ceph
+          bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+          echo "Release SDK amd64 uncompressed size: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( bytes < 3000000000 ))
+
+      - name: Verify symbols and offline tests
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMAGE" bash -euo pipefail <<'SCRIPT'
+          lib=/ceph/build/lib/libceph-common.so.2
+          readelf -SW "$lib" | grep -q '\.symtab' || { echo "libceph-common.so.2 lost its symbols" >&2; exit 1; }
+          if readelf -SW /usr/local/lib/ceph/erasure-code/libec_jerasure.so | grep -q '\.symtab'; then
+            echo "unexpected symbols in stripped plugin" >&2; exit 1
+          fi
+          echo "Symbol check passed"
+          kv_semantics/scripts/build-kv-agent.sh /tmp/agent
+          kv_semantics/scripts/build-kv-simulator.sh /tmp/agent /tmp/sim
+          ctest --test-dir /tmp/sim --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
+          kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent
+          kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent /tmp/sim
+          SCRIPT
+
+      - name: Publish validated release image
+        run: |
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE" --raw > "$RUNNER_TEMP/manifest.json"
+          jq -er '"Compressed amd64 release layers: \([.layers[].size] | add) bytes"' "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$IMAGE"
+
+  arm64:
+    name: release sdk arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    env:
+      TOOLCHAIN: kv-ceph-toolchain:tentacle-20.2.5-arm64
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kv-ceph-dev:tentacle-20.2.5-release-arm64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Restore temporary Ceph image
+        id: toolchain
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/ceph-arm64.tar
+          key: ceph-arm64-v1-${{ hashFiles('kv_semantics/ci/ceph-arm64/Dockerfile', 'kv_semantics/ci/ceph-arm64/build.sh') }}
+
+      - name: Compile Ceph on a cache miss
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          test "$(uname -m)" = aarch64
+          docker build --progress=plain -t "$TOOLCHAIN" kv_semantics/ci/ceph-arm64
+          docker save -o "$RUNNER_TEMP/ceph-arm64.tar" "$TOOLCHAIN"
+
+      - name: Cache the temporary image before slimming
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/ceph-arm64.tar
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Load cached Ceph image
+        if: steps.toolchain.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/ceph-arm64.tar"
+
+      - name: Export release SDK
+        run: |
+          docker build --progress=plain \
+            --build-arg SOURCE="$TOOLCHAIN" \
+            --build-arg KEEP_DELIVERED_SYMBOLS=1 \
+            -t "$IMAGE" kv_semantics/ci/ceph
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = arm64
+          bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+          echo "Release SDK arm64 uncompressed size: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( bytes < 3000000000 ))
+
+      - name: Verify symbols and offline tests
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMAGE" bash -euo pipefail <<'SCRIPT'
+          lib=/ceph/build/lib/libceph-common.so.2
+          readelf -SW "$lib" | grep -q '\.symtab' || { echo "libceph-common.so.2 lost its symbols" >&2; exit 1; }
+          if readelf -SW /usr/local/lib/ceph/erasure-code/libec_jerasure.so | grep -q '\.symtab'; then
+            echo "unexpected symbols in stripped plugin" >&2; exit 1
+          fi
+          echo "Symbol check passed"
+          kv_semantics/scripts/build-kv-agent.sh /tmp/agent
+          kv_semantics/scripts/build-kv-simulator.sh /tmp/agent /tmp/sim
+          ctest --test-dir /tmp/sim --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
+          kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent
+          kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent /tmp/sim
+          SCRIPT
+
+      - name: Publish validated release image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE" --raw > "$RUNNER_TEMP/manifest.json"
+          jq -er '"Compressed arm64 release layers: \([.layers[].size] | add) bytes"' "$RUNNER_TEMP/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$IMAGE"
