@@ -39,7 +39,7 @@ function(add_agent_process target source)
 endfunction()
 
 add_agent_process(kv-osd-agent-worker src/OSDAgentWorker.cc)
-add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/CephAdminAdapter.cc)
+add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/KVNetworkFault.cc src/CephAdminAdapter.cc)
 target_include_directories(kv_cluster_simulator PUBLIC include)
 target_link_libraries(kv_cluster_simulator PRIVATE kv_process)
 add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
@@ -62,13 +62,35 @@ if(BUILD_TESTING)
     add_dependencies(kv_cluster_simulator_test simulator_fake_agent)
     add_test(NAME kv_cluster_simulator_test COMMAND kv_cluster_simulator_test)
 
+    set_tests_properties(kv_cluster_simulator_test PROPERTIES LABELS unit TIMEOUT 60)
+
     set(KV_AGENT_LIBRARY "" CACHE FILEPATH "Agent library for real MON tests")
     if(KV_AGENT_LIBRARY)
-        add_agent_test(agent_control_plane_test ../agent/agent_control_plane_test.cc)
-        add_test(NAME agent_control_plane_test
-            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/ceph/run-kv-agent-cases.sh" "$<TARGET_FILE:agent_control_plane_test>")
-        set_tests_properties(agent_control_plane_test PROPERTIES
-            ENVIRONMENT "KV_AGENT_LIBRARY=${KV_AGENT_LIBRARY}"
-            RUN_SERIAL TRUE TIMEOUT 1140)
+        include(GoogleTest)
+        set(source ../agent/agent_control_plane_test.cc)
+        set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/ceph/run-kv-agent-cases.sh")
+        add_agent_test(agent_control_plane_test ${source})
+
+        # CTest invokes the launcher with one exact GTest filter and one fresh MON.
+        gtest_add_tests(TARGET "${launcher}" SOURCES ${source}
+            EXTRA_ARGS "$<TARGET_FILE:agent_control_plane_test>" TEST_LIST cases)
+        foreach(case IN LISTS cases)
+            if(case MATCHES "^AgentControlPlaneTest[.]")
+                set(labels functional)
+            elseif(case MATCHES "^AgentRecoveryTest[.]")
+                set(labels "recovery;slow")
+            elseif(case MATCHES "^AgentNetworkTest[.]")
+                set(labels "network;slow")
+            else()
+                message(FATAL_ERROR "Unclassified Agent test: ${case}")
+            endif()
+            set_tests_properties("${case}" PROPERTIES
+                ENVIRONMENT "KV_AGENT_LIBRARY=${KV_AGENT_LIBRARY}"
+                LABELS "agent;${labels}" RESOURCE_LOCK kv_mon TIMEOUT 300
+                FAIL_REGULAR_EXPRESSION "Running 0 tests")
+            if(case STREQUAL "AgentRecoveryTest.AutoOutAndRejoin")
+                set_tests_properties("${case}" PROPERTIES TIMEOUT 1220)
+            endif()
+        endforeach()
     endif()
 endif()

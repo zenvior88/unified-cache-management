@@ -26,6 +26,8 @@
 #include <chrono>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -52,12 +54,46 @@ void WaitFor(double poll, double timeout, const std::string& label, Predicate re
 }  // namespace detail
 
 struct KVClusterConfig {
-    std::filesystem::path agentLibrary;
-    std::string firstNodeIp = "127.20.1.11";
+    std::filesystem::path agent_library;
+    std::string first_node_ip = "127.20.1.11";
     int port = 6800;
-    unsigned heartbeat = 2;
-    double command = 20, startup = 60, request = 60, shutdown = 5;
-    double convergence = 120, poll = 0.4;
+    // All intervals and timeouts are in seconds.
+    unsigned heartbeat_interval = 2;
+    double command_timeout = 20;
+    double startup_timeout = 60;
+    double request_timeout = 60;
+    double shutdown_timeout = 5;
+    double convergence_timeout = 120;
+    double poll_interval = 0.4;
+};
+
+class KVGroup {
+public:
+    KVGroup(const KVGroup&) = delete;
+    KVGroup& operator=(const KVGroup&) = delete;
+
+    void CreatePool(std::string_view name, int node_count,
+                    const std::vector<std::string>& namespaces);
+    void DeletePool(std::string_view name);
+
+private:
+    friend class KVCluster;
+    KVGroup(KVCluster& owner, size_t index)
+        : cluster(owner), prefix("g" + std::to_string(index) + "-")
+    {
+    }
+
+    struct Pool {
+        std::set<std::string> namespaces;
+        std::vector<int> node_ids;
+        bool active = false;
+    };
+
+    void Activate();
+
+    KVCluster& cluster;
+    std::string prefix;
+    std::map<std::string, Pool> pools;
 };
 
 class KVCluster {
@@ -70,16 +106,15 @@ public:
     KVNode& AddNode();
     KVNode& GetNode(int id) { return *nodes.at(id); }
     void RemoveNode(int id);
+    std::vector<int> NodeIds() const;
     size_t Size() const { return nodes.size(); }
     void Start();
     void Stop();
 
-    void CreatePool(std::string_view pool, const std::vector<int>& ids);
-    void DeletePool(std::string_view pool, const std::vector<int>& ids);
-    void CreateNamespace(std::string_view pool, std::string_view ns);
-    void DeleteNamespace(std::string_view pool, std::string_view ns);
+    KVGroup& AddGroup();
 
 private:
+    friend class KVGroup;
     friend class KVNode;
     detail::CephAdminAdapter& Admin();
     detail::Process& Manager() const;
@@ -89,6 +124,7 @@ private:
     std::unique_ptr<detail::Directory> directory;
     std::unique_ptr<detail::CephAdminAdapter> admin;
     std::map<int, std::unique_ptr<KVNode>> nodes;
+    std::vector<std::unique_ptr<KVGroup>> groups;
     int nextNode = 0;
 };
 

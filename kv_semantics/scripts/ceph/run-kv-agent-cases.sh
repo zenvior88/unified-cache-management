@@ -21,33 +21,29 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# Each GoogleTest case reuses OSD IDs, so each needs a fresh MON.
+# gtest_add_tests supplies one filter. Keep the timeout inside the MON wrapper
+# so its EXIT trap can clean up even if the worker hangs.
 set -euo pipefail
 wrapper=$(cd "$(dirname "$0")" && pwd)/run-with-ceph-mon.sh
-binary=$1
-listing=$("$binary" --gtest_list_tests --gtest_color=no)
-mapfile -t cases < <(awk '
-    /^[^ ]/ { suite = $1 }
-    suite == "AgentControlPlaneTest." && /^  [A-Za-z]/ { print suite $1 }
-' <<<"$listing")
-(( ${#cases[@]} )) || { echo "No control-plane tests discovered" >&2; exit 1; }
+filter=$1
+binary=$2
+case "$filter" in
+    --gtest_filter=AgentNetworkTest.*)
+        command -v nft >/dev/null || { echo "Network tests require nft and NET_ADMIN" >&2; exit 1; }
+        ;;
+    --gtest_filter=AgentControlPlaneTest.*|--gtest_filter=AgentRecoveryTest.*) ;;
+    *) echo "Invalid test filter: $filter" >&2; exit 2 ;;
+esac
 
-failed=()
-for test in "${cases[@]}"; do
-    start=$SECONDS
-    echo "Running $test with a fresh MON"
-    # Bound the test process separately so the wrapper can still clean up its MON.
-    if "$wrapper" timeout -k 5 180 "$binary" --gtest_filter="$test"; then
-        echo "PASS $test ($((SECONDS - start))s)"
-    else
-        rc=$?
-        echo "FAIL $test ($((SECONDS - start))s, exit $rc)" >&2
-        failed+=("$test")
-    fi
-done
-
-echo "Control-plane tests: ${#cases[@]} total, ${#failed[@]} failed"
-if (( ${#failed[@]} )); then
-    printf '  FAILED %s\n' "${failed[@]}" >&2
-    exit 1
+export KV_AGENT_CASE=1
+export KV_TEST_AUTO_OUT=0
+export KV_AUTO_MARK_IN=false
+export KV_CEPH_PROFILE=${KV_CEPH_PROFILE:-fast}
+budget=180
+if [[ $filter == --gtest_filter=AgentRecoveryTest.AutoOutAndRejoin ]]; then
+    export KV_TEST_AUTO_OUT=1
+    if [[ $KV_CEPH_PROFILE == standard ]]; then budget=1100; fi
+elif [[ $filter == --gtest_filter=AgentRecoveryTest.ManualOutAndAutomaticRejoin ]]; then
+    export KV_AUTO_MARK_IN=true
 fi
+exec "$wrapper" timeout -k 5 "$budget" "$binary" "$filter"

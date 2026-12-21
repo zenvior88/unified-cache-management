@@ -44,9 +44,31 @@ void client(int fd, const Json& msg)
     check(API(kv_client_agent_init)(agent.get(), &cfg, KV_CLIENT_AGENT_ABI_VERSION, sizeof cfg));
     check(API(kv_client_agent_start)(agent.get()));
     serve(fd, [&](const Json& request) {
+        if (request.value("epoch", false)) {
+            uint64_t epoch = 0;
+            check(API(kv_client_agent_get_epoch)(agent.get(), &epoch));
+            return Json(epoch);
+        }
+        if (request.value("listNamespaces", false)) {
+            const char** names = nullptr;
+            size_t count = 0;
+            check(API(kv_client_agent_get_all_ns_name)(agent.get(), &names, &count));
+            auto freeNames = [&](auto ptr) {
+                API(kv_client_agent_free_ns_names)(agent.get(), ptr, count);
+            };
+            std::unique_ptr<const char*, decltype(freeNames)> guard(names, freeNames);
+            Json result = Json::array();
+            for (size_t i = 0; i < count; ++i) result.push_back(names[i]);
+            return result;
+        }
         kv_client_agent_node_view* rows = nullptr;
         size_t count = 0;
-        check(API(kv_client_agent_get_in_by_ns)(agent.get(), text(request, "ns"), &rows, &count));
+        if (request.value("upOnly", false))
+            check(API(kv_client_agent_get_view_by_ns)(agent.get(), text(request, "ns"), 1, 1, &rows,
+                                                      &count));
+        else
+            check(
+                API(kv_client_agent_get_in_by_ns)(agent.get(), text(request, "ns"), &rows, &count));
         auto freeRows = [&](auto ptr) { release(agent.get(), ptr, count); };
         std::unique_ptr<kv_client_agent_node_view, decltype(freeRows)> guard(rows, freeRows);
         Json view = Json::object();

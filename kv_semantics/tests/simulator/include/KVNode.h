@@ -39,8 +39,12 @@ public:
     void Start();
     void Stop();
     void Restart();
+    void Suspend();
+    void Resume();
+    void Kill();
     void StartHeartbeat();
     void StopHeartbeat();
+    void MarkIn();
     void MarkOut();
     bool IsRunning() const;
     int Pid() const;

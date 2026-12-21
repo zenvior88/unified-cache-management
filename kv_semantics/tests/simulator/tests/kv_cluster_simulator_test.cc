@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include <set>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "KVCluster.h"
 #include "detail/AgentCommand.h"
@@ -55,17 +56,47 @@ TEST(KVClusterTopologyTest, StableIdsAndAddresses)
 TEST(KVClusterTopologyTest, ValidateBeforeDispatch)
 {
     KVCluster cluster({SIMULATOR_FAKE_AGENT_LIB});
-    cluster.AddNode();
+    auto& first = cluster.AddGroup();
+    auto& second = cluster.AddGroup();
+    first.CreatePool("data", 2, {"a", "b"});
 
-    EXPECT_THROW(cluster.CreatePool("a", {}), std::invalid_argument);
-    EXPECT_THROW(cluster.CreatePool("a", {0, 0}), std::invalid_argument);
-    EXPECT_THROW(cluster.CreatePool("a", {1}), std::out_of_range);
-    EXPECT_THROW(cluster.CreateNamespace("a", ""), std::invalid_argument);
-    EXPECT_THROW(cluster.CreatePool("a", {0}), std::logic_error);
+    EXPECT_THROW(first.CreatePool("data", 1, {}), std::invalid_argument);
+    EXPECT_THROW(first.CreatePool("other", 1, {"a"}), std::invalid_argument);
+    EXPECT_THROW(second.CreatePool("data", 1, {"a"}), std::invalid_argument);
+    EXPECT_THROW(second.CreatePool("other", 0, {}), std::invalid_argument);
+    EXPECT_THROW(second.CreatePool("other", 1, {""}), std::invalid_argument);
+    EXPECT_THROW(second.CreatePool("other", 1, {"c", "c"}), std::invalid_argument);
+    EXPECT_THROW(cluster.RemoveNode(0), std::logic_error);
+    EXPECT_EQ(cluster.Size(), 2u);
+
+    // Ordering is immaterial. Each group owns distinct nodes.
+    second.CreatePool("data", 1, {"b", "a"});
+    EXPECT_EQ(cluster.Size(), 3u);
+    first.DeletePool("data");
+    EXPECT_EQ(cluster.Size(), 1u);
+    EXPECT_EQ(cluster.GetNode(2).Id(), 2);
 
     KVClusterConfig options{SIMULATOR_FAKE_AGENT_LIB};
-    options.firstNodeIp = "10.0.0.1";
+    options.first_node_ip = "10.0.0.1";
     EXPECT_THROW(KVCluster{options}, std::invalid_argument);
+}
+
+TEST(KVClusterTopologyTest, RecreateSharedPool)
+{
+    KVCluster cluster({SIMULATOR_FAKE_AGENT_LIB});
+    auto& first = cluster.AddGroup();
+    auto& second = cluster.AddGroup();
+    first.CreatePool("data", 2, {"a", "b"});
+    second.CreatePool("data", 1, {"a", "b"});
+    first.DeletePool("data");
+    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({2}));
+
+    // The surviving group still defines the namespace set.
+    EXPECT_THROW(first.CreatePool("data", 1, {"a"}), std::invalid_argument);
+    second.DeletePool("data");
+    EXPECT_TRUE(cluster.NodeIds().empty());
+    first.CreatePool("data", 1, {"a"});
+    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({3}));
 }
 
 class AgentWorkerTest : public testing::Test {
@@ -146,6 +177,25 @@ TEST_F(AgentWorkerTest, UnknownCommandKeepsChannelUsable)
 
     request[cmd::Op] = cmd::StopHeartbeat;
     EXPECT_EQ(node->call(request, 2), true);
+}
+
+TEST_F(AgentWorkerTest, SuspendResumeAndKill)
+{
+    auto worker = start(0);
+    worker->Signal(SIGSTOP);
+    int status = 0;
+    WaitFor(0.01, 2, "SIGSTOP",
+            [&] { return waitpid(worker->pid(), &status, WUNTRACED | WNOHANG) == worker->pid(); });
+    ASSERT_TRUE(WIFSTOPPED(status));
+
+    worker->Signal(SIGCONT);
+    Json request;
+    request[cmd::Op] = cmd::StopHeartbeat;
+    EXPECT_EQ(worker->call(request, 2), true);
+
+    worker->Signal(SIGKILL);
+    WaitFor(0.01, 2, "worker exit", [&] { return !worker->running(); });
+    EXPECT_THROW(worker->Signal(SIGCONT), std::logic_error);
 }
 
 TEST_F(AgentWorkerTest, InvalidLibrary)

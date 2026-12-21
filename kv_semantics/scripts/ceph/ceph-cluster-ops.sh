@@ -21,6 +21,11 @@ case "$action" in
         exec ceph-mon -i a -c "$CEPH_CONF" --mkfs --monmap map --keyring mon.keyring
         ;;
     fsid) mon fsid ;;
+    down-out)
+        mon config set mon mon_osd_down_out_interval "$1"
+        actual=$(mon config get mon mon_osd_down_out_interval)
+        [ "$actual" = "$1" ] || { echo "Unexpected down-out interval: $actual" >&2; exit 1; }
+        ;;
     client) ceph-authtool admin.keyring -n client.admin --print-key ;;
     identity)
         id=$1

@@ -46,7 +46,6 @@ jobs:
           '
 
       - name: Build Agent and smoke tools
-        id: agent
         run: |
           docker run --rm --network none \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
@@ -54,7 +53,6 @@ jobs:
             "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
 
       - name: Build simulator and control-plane tests
-        id: simulator
         run: |
           docker run --rm --network none \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
@@ -69,19 +67,8 @@ jobs:
             "$IMAGE" ctest --test-dir /build/simulator \
               --no-tests=error --output-on-failure -R '^kv_cluster_simulator_test$'
 
-      - name: Run OSD Agent and OSDMap pull smoke
-        if: ${{ !cancelled() && steps.agent.outcome == 'success' }}
+      - name: Run fast smoke, functional, recovery and network suites in parallel
+        timeout-minutes: 25
         run: |
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build" \
-            "$IMAGE" kv_semantics/scripts/run-kv-agent-smoke.sh /build/agent
-
-      - name: Run Agent control-plane tests
-        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 20
-        run: |
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build" \
-            "$IMAGE" kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator
+          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
+            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports"

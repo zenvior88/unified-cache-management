@@ -3,8 +3,8 @@
 The Linux C++17 test library runs one Agent per process. Each node gets
 a unique loopback IP and a stable integer ID. The client observer runs
 in a separate process. Tests use the public Agent ABI to change resources
-and read the resulting views from the Client Agent. The simulator keeps
-no copy of pool membership or namespace state. It does not implement KV I/O.
+and read the resulting views from the Client Agent. Groups describe the requested topology. Tests read live membership from MON
+and the Client Agent. The simulator does not implement KV I/O.
 
 ## Use in a live test
 
@@ -16,27 +16,28 @@ using namespace ucm::kv::simulator;
 void example(const std::filesystem::path& library)
 {
     KVCluster cluster({library});
-    cluster.AddNode();
-    cluster.AddNode();
+    auto& first = cluster.AddGroup();
+    first.CreatePool("data", 2, {"images", "videos"});
     cluster.Start();
-    cluster.CreatePool("alpha", {0, 1});
-    cluster.CreateNamespace("alpha", "images");
 
-    cluster.AddNode().Start();
-    cluster.CreatePool("beta", {2});
-    cluster.CreateNamespace("beta", "images");
+    auto& second = cluster.AddGroup();
+    second.CreatePool("data", 1, {"images", "videos"});
+    cluster.Start();
 
-    cluster.DeleteNamespace("beta", "images");
-    cluster.DeletePool("beta", {2});
-    cluster.RemoveNode(2);
+    second.DeletePool("data");
 }
 ```
 
-AddNode allocates a node. Start launches pending nodes and waits for
-MON to report UP and IN. Stop ends processes. RemoveNode marks a running
-node OUT and releases its process without purging MON metadata. Delete
-resources before removing their members. Node references remain valid
-until removal or cluster destruction. IDs are never reused within a cluster.
+CreatePool allocates distinct members. Pool names and namespace names are
+unique within a group. Across groups, pools with the same name must declare
+the same namespace set in any order. The simulator prefixes the pool name
+with a group ID for MON. The Client Agent sees the original namespace and
+combines members from matching pools.
+
+Start launches pending nodes, waits for UP and IN, then applies pending pools.
+DeletePool removes the namespaces and pool, marks its members OUT and releases
+their processes. Node references expire on removal. IDs are never reused.
+Use AddNode for standalone nodes without a pool.
 
 Resource calls wait for the ABI callback. Client views converge separately.
 See [agent_control_plane_test.cc](../agent/agent_control_plane_test.cc) for bounded waits and assertions.
@@ -66,12 +67,56 @@ kv_semantics/scripts/run-kv-agent-smoke.sh /tmp/agent-build
 kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent-build /tmp/kv-live
 ```
 
-CI pulls the pinned development image once. Separate containers share the same
-build paths. The smoke tools share one MON. The integration command runs only
-the control-plane suite and reuses the library path configured at build time.
-Each test has 180 seconds after MON startup. Failures are reported together.
+## Selecting live cases
 
-The runner creates a fresh MON per control-plane case using the shared scripts in
-[ceph](../../scripts/ceph). Keep the kv-osd-agent-worker and kv-client-agent-worker executables beside
-the test binary. The public headers are in include/. Headers in include/detail/
-are internal to the test harness.
+Build once. The integration script defaults to `functional`. Use CTest 3.21+
+for JUnit reports. The optional last argument is a CTest name regex.
+
+```sh
+runner=kv_semantics/scripts/run-kv-agent-integration.sh
+ctest --test-dir /tmp/kv-live -N -L agent
+"$runner" /tmp/agent-build /tmp/kv-live functional
+"$runner" /tmp/agent-build /tmp/kv-live recovery
+"$runner" /tmp/agent-build /tmp/kv-live recovery AutoOutAndRejoin
+KV_CEPH_PROFILE=standard "$runner" /tmp/agent-build /tmp/kv-live recovery HeartbeatLossAndRecovery
+```
+
+Every live case has a fresh MON. A CTest resource lock protects the shared ports
+within one CTest invocation. Use separate network namespaces and writable build
+directories for concurrent invocations. CTest writes `agent-<suite>.xml` in the
+build directory. Select `-L unit` for offline tests. Both recovery and network
+carry the additional `slow` label.
+
+| Profile | Report timeout | DOWN to automatic OUT | Case budget after MON startup |
+|---|---:|---:|---:|
+| fast (default) | 10 s | 120 s | 180 s |
+| fast, AutoOutAndRejoin | 10 s | 15 s | 180 s |
+| standard | 30 s | 900 s | 180 s, or 1100 s for AutoOutAndRejoin |
+
+The isolated MON checks its live settings before each case. The subtree limit
+is set to `osd` (type 0) and adaptive OUT timing is disabled. Both minimum
+ratios are zero. Only `ManualOutAndAutomaticRejoin` enables
+`mon_osd_auto_mark_in` so a boot after manual OUT can restore membership.
+`AutoOutAndRejoin` keeps that setting off and enables `mon_osd_auto_mark_auto_out_in`.
+Both tests resume heartbeats without calling KVNode::Start() or MarkIn()
+during recovery. Smoke keeps its own
+startup policy. The profiles change MON timing, not Agent internal timers.
+
+The ABI v1 client can wait 900 seconds before falling back to MON when no
+UP/IN source remains. Empty-cluster, last-pool and total outage checks use a
+fresh observer after the transition and require a nonzero OSDMap epoch.
+Partial group failures use the same live observer across changes.
+
+## Network isolation
+
+Use `network` only in a disposable Linux container with `--network none`,
+`--cap-add NET_ADMIN` and `nft`. The `all` selector includes network cases.
+The legacy `KV_NETWORK_FAULTS=1` selector still works when no suite is supplied.
+
+```sh
+kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent-build /tmp/kv-live network
+```
+
+Rules target one node and the private MON. Tests check packet counters,
+remove their own nft table and wait for automatic recovery. Discard the
+container after the run, including on timeout. Never use the host network.

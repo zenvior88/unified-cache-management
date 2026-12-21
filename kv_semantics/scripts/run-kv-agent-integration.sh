@@ -21,9 +21,25 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# Run only the live suite. CTest supplies the Agent path from the build.
+# Usage: run-kv-agent-integration.sh AGENT BUILD [functional|recovery|network|all] [case regex]
 set -euo pipefail
 agent=$(realpath "${1:-agent-build}")
 build=${2:-sim-build}
+suite=${3:-functional}
+if [[ ${KV_NETWORK_FAULTS:-0} == 1 && $# -lt 3 ]]; then suite=network; fi
+case "$suite" in
+    functional|recovery|network) label="^$suite$" ;;
+    all) label='^agent$' ;;
+    *) echo "Unknown suite: $suite" >&2; exit 2 ;;
+esac
+
 export LD_LIBRARY_PATH="$agent/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-ctest --test-dir "$build" --no-tests=error --verbose -R '^agent_control_plane_test$'
+# The generated test file uses absolute paths to the shared read-only binaries.
+# Each container keeps its own CTest logs, locks and last-failed state.
+results=${KV_RESULTS_DIR:-$build}
+if [[ "$results" != "$build" ]]; then
+    mkdir -p "$results"
+    cp "$build/CTestTestfile.cmake" "$results/"
+fi
+ctest --test-dir "$results" --no-tests=error --output-on-failure \
+    -L "$label" -R "${4:-.*}"

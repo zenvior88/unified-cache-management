@@ -22,7 +22,11 @@
  * SOFTWARE.
  * */
 
+#include "KVNode.h"
+#include <csignal>
 #include <fstream>
+#include <utility>
+#include <vector>
 #include "KVCluster.h"
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
@@ -39,11 +43,11 @@ std::string uuid()
 }
 
 bool IsReady(const std::vector<detail::OsdStatus>& rows, int id, std::string_view endpoint,
-             bool requireIn)
+             bool require_in)
 {
     for (const auto& row : rows) {
         if (row.id != id) continue;
-        if (!row.up || (requireIn && !row.in)) return false;
+        if (!row.up || (require_in && !row.in)) return false;
         for (std::string_view addr : row.addresses) {
             if (addr.substr(0, 3) == "v1:" || addr.substr(0, 3) == "v2:") addr.remove_prefix(3);
             if (addr.substr(0, addr.find('/')) == endpoint) return true;
@@ -70,37 +74,38 @@ detail::Process& KVNode::Worker()
 void KVNode::Start()
 {
     if (IsRunning()) return;
-    auto& s = cluster.config;
+    const auto& config = cluster.config;
     auto& admin = cluster.Admin();
-    auto endpoint = ip + ":" + std::to_string(s.port);
+    auto endpoint = ip + ":" + std::to_string(config.port);
     auto label = "node-" + std::to_string(id);
     if (key.empty()) {
         uid = uuid();
         key = admin.CreateOsd(id, uid);
     }
     std::vector<std::string> argv{(detail::resources() / "kv-osd-agent-worker").string(),
-                                  s.agentLibrary.string()};
-    auto child =
-        std::make_unique<detail::Process>(cluster.directory->path, label, argv, s.shutdown, true);
-    child->call(
-        {
-            {"id",        id                },
-            {"uuid",      uid               },
-            {"key",       key               },
-            {"host",      admin.GetMonHost()},
-            {"address",   endpoint          },
-            {"heartbeat", s.heartbeat       }
-    },
-        s.request);
-    auto wait = [&](bool requireIn) {
-        detail::WaitFor(s.poll, s.startup, label + (requireIn ? " IN" : " UP"), [&] {
-            if (!child->running()) throw std::runtime_error(label + " exited");
-            return IsReady(admin.GetOsdStatus(), id, endpoint, requireIn);
-        });
+                                  config.agent_library.string()};
+    auto child = std::make_unique<detail::Process>(cluster.directory->path, label, argv,
+                                                   config.shutdown_timeout, true);
+    detail::Json init = {
+        {"id",        id                       },
+        {"uuid",      uid                      },
+        {"key",       key                      },
+        {"host",      admin.GetMonHost()       },
+        {"address",   endpoint                 },
+        {"heartbeat", config.heartbeat_interval}
     };
-    wait(false);
+    child->call(init, config.request_timeout);
+
+    auto wait_for_registration = [&](bool require_in) {
+        detail::WaitFor(config.poll_interval, config.startup_timeout,
+                        label + (require_in ? " IN" : " UP"), [&] {
+                            if (!child->running()) throw std::runtime_error(label + " exited");
+                            return IsReady(admin.GetOsdStatus(), id, endpoint, require_in);
+                        });
+    };
+    wait_for_registration(false);
     admin.MarkIn(id);
-    wait(true);
+    wait_for_registration(true);
     worker = std::move(child);
 }
 
@@ -111,14 +116,23 @@ void KVNode::Restart()
     Start();
 }
 
+void KVNode::Suspend() { Worker().Signal(SIGSTOP); }
+void KVNode::Resume() { Worker().Signal(SIGCONT); }
+void KVNode::Kill()
+{
+    Worker().Signal(SIGKILL);
+    worker.reset();
+}
+
 void KVNode::Command(std::string_view op)
 {
     detail::Json request;
     request[detail::cmd::Op] = std::string(op);
-    Worker().call(request, cluster.config.request);
+    Worker().call(request, cluster.config.request_timeout);
 }
 
 void KVNode::StopHeartbeat() { Command(detail::cmd::StopHeartbeat); }
 void KVNode::StartHeartbeat() { Command(detail::cmd::StartHeartbeat); }
+void KVNode::MarkIn() { cluster.Admin().MarkIn(id); }
 void KVNode::MarkOut() { Command(detail::cmd::MarkOut); }
 }  // namespace ucm::kv::simulator

@@ -33,6 +33,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -122,6 +123,13 @@ bool Process::running()
     auto rc = waitpid(id, &status, WNOHANG);
     if (rc == id || (rc < 0 && errno == ECHILD)) id = -1;
     return id > 0;
+}
+
+void Process::Signal(int signal)
+{
+    if (!running()) throw std::logic_error("Worker exited");
+    if (kill(id, signal) != 0)
+        throw std::system_error(errno, std::generic_category(), "Signal worker");
 }
 
 bool Process::wait(double seconds)

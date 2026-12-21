@@ -52,6 +52,7 @@ public:
     Process& operator=(const Process&) = delete;
 
     bool running();
+    void Signal(int signal);
     int pid() const { return id; }
     std::string output(double seconds);
     Json call(const Json& request, double seconds);
