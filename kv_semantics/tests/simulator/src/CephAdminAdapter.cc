@@ -70,6 +70,15 @@ std::string CephAdminAdapter::CreateOsd(int id, std::string_view uuid) const
 
 void CephAdminAdapter::MarkIn(int id) const { Execute("in", {std::to_string(id)}); }
 
+std::vector<std::string> CephAdminAdapter::GetPoolNames() const
+{
+    auto dump = Json::parse(Execute("dump"));
+    std::vector<std::string> names;
+    for (const auto& pool : dump.at("pools"))
+        names.push_back(pool.at("pool_name").get<std::string>());
+    return names;
+}
+
 std::vector<OsdStatus> CephAdminAdapter::GetOsdStatus() const
 {
     std::vector<OsdStatus> result;

@@ -31,6 +31,7 @@
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
 #include "detail/Process.h"
+#include "detail/SyncStage.h"
 
 namespace ucm::kv::simulator {
 namespace {
@@ -71,7 +72,9 @@ detail::Process& KVNode::Worker()
     return *worker;
 }
 
-void KVNode::Start()
+void KVNode::Start() { StartWorker(true); }
+
+void KVNode::StartWorker(bool markIn)
 {
     if (IsRunning()) return;
     const auto& config = cluster.config;
@@ -104,9 +107,93 @@ void KVNode::Start()
                         });
     };
     wait_for_registration(false);
-    admin.MarkIn(id);
-    wait_for_registration(true);
+    if (markIn) {
+        admin.MarkIn(id);
+        wait_for_registration(true);
+    } else {
+        child->call(
+            {
+                {detail::cmd::Op, detail::cmd::MarkOut}
+        },
+            config.request_timeout);
+    }
     worker = std::move(child);
+}
+
+void KVNode::AddToCluster()
+{
+    namespace cmd = detail::cmd;
+    namespace stage = detail::stage;
+    if (pool.empty()) throw std::logic_error("Node has no configured pool");
+    auto& agent = Worker();
+    auto timeout = cluster.config.request_timeout;
+    auto& sync = cluster.sync;
+    sync.Process(id, stage::AddBegin);
+    agent.call(
+        {
+            {cmd::Op, cmd::CreatePool},
+            {"pool",  pool           },
+            {"ids",   {id}           }
+    },
+        timeout);
+    sync.Process(id, stage::AddAfterCreateRoot);
+    for (const auto& ns : namespaces)
+        agent.call(
+            {
+                {cmd::Op, cmd::CreateNamespace},
+                {"pool",  pool                },
+                {"ns",    ns                  }
+        },
+            timeout);
+    sync.Process(id, stage::AddAfterCreateNamespaces);
+    MarkIn();
+    sync.Process(id, stage::AddEnd);
+}
+
+void KVNode::RemoveFromCluster()
+{
+    namespace cmd = detail::cmd;
+    namespace stage = detail::stage;
+    if (pool.empty()) throw std::logic_error("Node has no configured pool");
+    auto& agent = Worker();
+    auto timeout = cluster.config.request_timeout;
+    auto& sync = cluster.sync;
+    sync.Process(id, stage::RemoveBegin);
+    Command(cmd::CrushRemove);
+    sync.Process(id, stage::RemoveAfterCrushRemove);
+    sync.Process(id, stage::RemoveBeforeCheckRootEmpty);
+    bool empty = agent
+                     .call(
+                         {
+                             {cmd::Op, cmd::CheckRootEmpty},
+                             {"pool",  pool               }
+    },
+                         timeout)
+                     .get<bool>();
+    sync.Process(id, stage::RemoveAfterCheckRootEmpty, empty);
+    if (empty) {
+        sync.Process(id, stage::RemoveBeforeDeleteNamespaces);
+        for (const auto& ns : namespaces)
+            agent.call(
+                {
+                    {cmd::Op, cmd::DeleteNamespace},
+                    {"pool",  pool                },
+                    {"ns",    ns                  }
+            },
+                timeout);
+        sync.Process(id, stage::RemoveAfterDeleteNamespaces);
+        // Already detached. Never issue another global OSD removal during root cleanup.
+        agent.call(
+            {
+                {cmd::Op, cmd::DeletePool      },
+                {"pool",  pool                 },
+                {"ids",   detail::Json::array()}
+        },
+            timeout);
+    }
+    sync.Process(id, stage::RemoveBeforeMarkOut);
+    MarkOut();
+    sync.Process(id, stage::RemoveEnd);
 }
 
 void KVNode::Stop() { worker.reset(); }

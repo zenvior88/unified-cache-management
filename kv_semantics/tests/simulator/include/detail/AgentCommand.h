@@ -31,6 +31,8 @@ inline constexpr char Op[] = "op";
 
 inline constexpr std::string_view StopHeartbeat = "pause";
 inline constexpr std::string_view StartHeartbeat = "resume";
+inline constexpr std::string_view CrushRemove = "crushRemove";
+inline constexpr std::string_view CheckRootEmpty = "checkRootEmpty";
 inline constexpr std::string_view MarkOut = "out";
 inline constexpr std::string_view CreatePool = "createPool";
 inline constexpr std::string_view DeletePool = "deletePool";

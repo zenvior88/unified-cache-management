@@ -37,6 +37,50 @@ using namespace ucm::kv::simulator::detail;
 
 namespace {
 
+TEST(SyncPointTest, OrdersParticipantsAndResetsEachRound)
+{
+    SyncPoint sync;
+    sync.LoadDependency({
+        {{0, "checked"}, {1, "join"}  },
+        {{1, "joined"},  {0, "delete"}}
+    });
+    sync.SetJitter(42, std::chrono::milliseconds(2));
+    for (int round = 0; round < 2; ++round) {
+        std::vector<int> order;
+        ParallelFor({0, 1}, sync, [&](int id) {
+            if (id == 0) {
+                order.push_back(0);
+                sync.Process(0, "checked");
+                sync.Process(0, "delete");
+                order.push_back(2);
+            } else {
+                sync.Process(1, "join");
+                order.push_back(1);
+                sync.Process(1, "joined");
+            }
+        });
+        EXPECT_EQ(order, (std::vector<int>{0, 1, 2}));
+    }
+}
+
+TEST(SyncPointTest, CancelsWaitersAndRejectsDuplicateWorkers)
+{
+    SyncPoint sync;
+    sync.timeout = std::chrono::milliseconds(100);
+    sync.LoadDependency({
+        {{1, "missing"}, {0, "wait"}}
+    });
+    EXPECT_THROW(ParallelFor({0, 0}, sync, [](int) {}), std::invalid_argument);
+    EXPECT_THROW(ParallelFor({0, 1}, sync,
+                             [&](int id) {
+                                 if (id == 1) throw std::logic_error("worker failed");
+                                 sync.Process(id, "wait");
+                             }),
+                 std::logic_error);
+    EXPECT_THROW(ParallelFor({0}, sync, [&](int id) { sync.Process(id, "wait"); }),
+                 std::runtime_error);
+}
+
 TEST(KVClusterTopologyTest, StableIdsAndAddresses)
 {
     KVCluster cluster({SIMULATOR_FAKE_AGENT_LIB});
@@ -70,10 +114,10 @@ TEST(KVClusterTopologyTest, ValidateBeforeDispatch)
     EXPECT_EQ(cluster.Size(), 2u);
 
     // Ordering is immaterial. Each group owns distinct nodes.
-    second.CreatePool("data", 1, {"b", "a"});
-    EXPECT_EQ(cluster.Size(), 3u);
+    second.CreatePool("data", 2, {"b", "a"});
+    EXPECT_EQ(cluster.Size(), 4u);
     first.DeletePool("data");
-    EXPECT_EQ(cluster.Size(), 1u);
+    EXPECT_EQ(cluster.Size(), 2u);
     EXPECT_EQ(cluster.GetNode(2).Id(), 2);
 
     KVClusterConfig options{SIMULATOR_FAKE_AGENT_LIB};
@@ -87,16 +131,16 @@ TEST(KVClusterTopologyTest, RecreateSharedPool)
     auto& first = cluster.AddGroup();
     auto& second = cluster.AddGroup();
     first.CreatePool("data", 2, {"a", "b"});
-    second.CreatePool("data", 1, {"a", "b"});
+    second.CreatePool("data", 2, {"a", "b"});
     first.DeletePool("data");
-    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({2}));
+    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({2, 3}));
 
     // The surviving group still defines the namespace set.
     EXPECT_THROW(first.CreatePool("data", 1, {"a"}), std::invalid_argument);
     second.DeletePool("data");
     EXPECT_TRUE(cluster.NodeIds().empty());
-    first.CreatePool("data", 1, {"a"});
-    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({3}));
+    first.CreatePool("data", 2, {"a"});
+    EXPECT_EQ(cluster.NodeIds(), std::vector<int>({4, 5}));
 }
 
 class AgentWorkerTest : public testing::Test {

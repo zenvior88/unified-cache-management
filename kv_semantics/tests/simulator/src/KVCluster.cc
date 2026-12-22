@@ -100,6 +100,13 @@ void KVCluster::RemoveNode(int id)
     nodes.erase(id);
 }
 
+// Allocate identities and fork workers before concurrent membership calls.
+void KVCluster::PrepareNodes()
+{
+    for (auto& [id, node] : nodes)
+        if (!node->IsRunning()) node->StartWorker(false);
+}
+
 void KVCluster::Start()
 {
     std::vector<KVNode*> started;
@@ -189,7 +196,12 @@ void KVGroup::CreatePool(std::string_view pool_name, int node_count,
     // Allocate members exclusively to this pool, before any live MON operations.
     try {
         pool.node_ids.reserve(node_count);
-        for (int i = 0; i < node_count; ++i) pool.node_ids.push_back(cluster.AddNode().Id());
+        for (int i = 0; i < node_count; ++i) {
+            auto& node = cluster.AddNode();
+            pool.node_ids.push_back(node.Id());
+            node.pool = prefix + pool_key;
+            node.namespaces = namespaces;
+        }
         pools.emplace(pool_key, std::move(pool));
     } catch (...) {
         for (int id : pool.node_ids) cluster.nodes.erase(id);

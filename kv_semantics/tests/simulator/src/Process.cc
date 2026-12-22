@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <string_view>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -75,7 +76,7 @@ Json receivePacket(int fd, double seconds)
     return Json::parse(data);
 }
 
-// Only this single-threaded supervisor forks. All sockets are close-on-exec
+// Membership threads may fork concurrently. All sockets are close-on-exec
 // except the private endpoint explicitly handed to one worker.
 Process::Process(const fs::path& root, const std::string& label, std::vector<std::string> args,
                  double shutdown, bool worker)
@@ -87,10 +88,19 @@ Process::Process(const fs::path& root, const std::string& label, std::vector<std
     int pair[2];
     if (socketpair(AF_UNIX, (worker ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC, 0, pair))
         throw std::runtime_error("socketpair failed");
+    // Use the shell only for PATH lookup of bare executable names.
+    if (args.at(0).find('/') == std::string::npos)
+        args.insert(args.begin(), {"/bin/sh", "-c", "exec \"$@\"", "sh"});
     if (worker) args.push_back(std::to_string(pair[1]));
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
+    // Build the environment before fork. Do not call setenv or stdio in the child.
+    std::string home = "HOME=" + root.string();
+    std::vector<char*> env{home.data()};
+    for (auto entry = environ; *entry; ++entry)
+        if (std::string_view(*entry).substr(0, 5) != "HOME=") env.push_back(*entry);
+    env.push_back(nullptr);
     auto owner = getpid();
     id = fork();
     if (id == 0) {
@@ -103,9 +113,10 @@ Process::Process(const fs::path& root, const std::string& label, std::vector<std
             _exit(126);
         close(fd);
         if (worker && fcntl(pair[1], F_SETFD, 0) < 0) _exit(126);
-        if (!freopen("/dev/null", "r", stdin)) _exit(126);
-        setenv("HOME", root.c_str(), 1);
-        execvp(argv[0], argv.data());
+        int input = open("/dev/null", O_RDONLY);
+        if (input < 0 || dup2(input, STDIN_FILENO) < 0) _exit(126);
+        if (input != STDIN_FILENO) close(input);
+        execve(argv[0], argv.data(), env.data());
         _exit(127);
     }
     close(pair[1]);

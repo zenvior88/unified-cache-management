@@ -34,6 +34,7 @@
 #include <thread>
 #include <vector>
 #include "KVNode.h"
+#include "SyncPoint.h"
 
 namespace ucm::kv::simulator {
 namespace detail {
@@ -109,6 +110,8 @@ public:
     std::vector<int> NodeIds() const;
     size_t Size() const { return nodes.size(); }
     void Start();
+    void PrepareNodes();
+    SyncPoint sync;
     void Stop();
 
     KVGroup& AddGroup();

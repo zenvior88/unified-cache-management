@@ -21,7 +21,7 @@ void example(const std::filesystem::path& library)
     cluster.Start();
 
     auto& second = cluster.AddGroup();
-    second.CreatePool("data", 1, {"images", "videos"});
+    second.CreatePool("data", 2, {"images", "videos"});
     cluster.Start();
 
     second.DeletePool("data");
@@ -120,3 +120,63 @@ kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent-build /tmp/kv-live n
 Rules target one node and the private MON. Tests check packet counters,
 remove their own nft table and wait for automatic recovery. Discard the
 container after the run, including on timeout. Never use the host network.
+
+## Concurrent membership on an isolated test MON
+
+Use a fresh disposable MON. These operations can delete pools. Configure groups
+on one controller thread, then use the per-node path instead of Start/DeletePool:
+
+```cpp
+for (int count : groupSizes) cluster.AddGroup().CreatePool("data", count, {"images"});
+cluster.PrepareNodes();
+auto ids = cluster.NodeIds();
+cluster.sync.SetJitter(42, std::chrono::milliseconds(20));
+ParallelFor(ids, cluster.sync, [&](int id) { cluster.GetNode(id).AddToCluster(); });
+ParallelFor(ids, cluster.sync, [&](int id) { cluster.GetNode(id).RemoveFromCluster(); });
+```
+
+PrepareNodes starts pending workers and marks them OUT. Membership calls use
+each node's own worker. Removing a member keeps its process, identity and
+configuration available for rejoining. Keep topology and sync configuration
+fixed while a batch runs. Use one task per node. Do not mix these calls with
+group activation/deletion on the same topology. Discard the MON after errors.
+
+Each ParallelFor round resets completed points and per-node jitter streams.
+LoadDependency pairs are ordered (predecessor, successor). A point completes
+after its callback. Use each named point once per node per round. Callbacks run
+on participant threads and must return promptly. Dependency waits time out
+after 30 seconds by default. Cancellation cannot undo an in-flight MON command.
+
+`agent_concurrency_test.cc` holds every case that drives several workers at
+once. They all belong to the `AgentConcurrencyTest` suite and carry the CTest
+label `concurrency`; the ordinary suites cover single-worker behaviour. Each case gets a fresh MON. Run them from the repository
+root with:
+
+```sh
+KV_JITTER_SEED=42 \
+  kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent-build /tmp/kv-live concurrency
+```
+
+Omit KV_JITTER_SEED to randomize group creation. The seed reproduces delay
+choices, not MON scheduling. Sync points control ABI boundaries only.
+
+Every selected case runs at least once. CTest does not stop on the first
+failure, so all cases report their own result and the run ends with the full
+failure list.
+
+Set KV_CASE_REPEATS to rerun a case on a fresh MON per iteration. A case stops
+at its first failing iteration and reports that iteration and its seed, so a
+deterministic defect costs one run instead of N. Replay one iteration with a
+single seed:
+
+```sh
+KV_JITTER_SEED=42 KV_CASE_REPEATS=1 \
+  kv_semantics/scripts/run-kv-agent-integration.sh /tmp/agent-build /tmp/kv-live concurrency \
+  'FullMemberRotation'
+```
+
+With KV_JITTER_SEED set, iteration N uses seed `KV_JITTER_SEED + N - 1`.
+
+Include `[concurrency]` in the pushed commit message to run these probes
+on the validation branch. A failing probe fails validation after the other
+suites have had a chance to run.

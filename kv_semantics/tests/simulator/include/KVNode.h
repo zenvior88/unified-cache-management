@@ -26,6 +26,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ucm::kv::simulator {
 class KVCluster;
@@ -38,6 +39,8 @@ public:
     ~KVNode();
     void Start();
     void Stop();
+    void AddToCluster();
+    void RemoveFromCluster();
     void Restart();
     void Suspend();
     void Resume();
@@ -53,6 +56,10 @@ public:
 
 private:
     friend class KVCluster;
+    friend class KVGroup;
+    void StartWorker(bool markIn);
+    std::string pool;
+    std::vector<std::string> namespaces;
 
     KVNode(KVCluster& owner, int id, std::string address);
     detail::Process& Worker();

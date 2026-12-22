@@ -31,7 +31,7 @@ case "$filter" in
     --gtest_filter=AgentNetworkTest.*)
         command -v nft >/dev/null || { echo "Network tests require nft and NET_ADMIN" >&2; exit 1; }
         ;;
-    --gtest_filter=AgentControlPlaneTest.*|--gtest_filter=AgentRecoveryTest.*) ;;
+    --gtest_filter=AgentControlPlaneTest.*|--gtest_filter=AgentRecoveryTest.*|--gtest_filter=AgentConcurrencyTest.*) ;;
     *) echo "Invalid test filter: $filter" >&2; exit 2 ;;
 esac
 
@@ -46,4 +46,28 @@ if [[ $filter == --gtest_filter=AgentRecoveryTest.AutoOutAndRejoin ]]; then
 elif [[ $filter == --gtest_filter=AgentRecoveryTest.ManualOutAndAutomaticRejoin ]]; then
     export KV_AUTO_MARK_IN=true
 fi
-exec "$wrapper" timeout -k 5 "$budget" "$binary" "$filter"
+
+# Cases reuse OSD IDs, so every iteration needs its own MON. KV_CASE_REPEATS
+# repeats one case to expose intermittent failures. The first failing iteration
+# stops this case only: its log and seed are the evidence, and further
+# iterations of the same defect only cost time. CTest keeps running the
+# remaining cases, so one failure never hides the others.
+repeats=${KV_CASE_REPEATS:-1}
+[[ $repeats =~ ^[1-9][0-9]*$ ]] || { echo "Invalid KV_CASE_REPEATS: $repeats" >&2; exit 2; }
+base_seed=${KV_JITTER_SEED:-}
+
+for ((iteration = 1; iteration <= repeats; ++iteration)); do
+    if [[ -n $base_seed ]]; then
+        export KV_JITTER_SEED=$((base_seed + iteration - 1))
+    fi
+    echo "=== $filter iteration $iteration/$repeats seed=${KV_JITTER_SEED:-random}"
+    if "$wrapper" timeout -k 5 "$budget" "$binary" "$filter"; then
+        echo "PASS $filter iteration $iteration"
+        continue
+    fi
+    status=$?
+    echo "FAIL $filter iteration $iteration of $repeats (exit $status, seed=${KV_JITTER_SEED:-random})" >&2
+    exit 1
+done
+
+echo "$filter: $repeats iteration(s) passed"

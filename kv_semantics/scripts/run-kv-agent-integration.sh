@@ -21,14 +21,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# Usage: run-kv-agent-integration.sh AGENT BUILD [functional|recovery|network|all] [case regex]
+# Usage: run-kv-agent-integration.sh AGENT BUILD [functional|recovery|network|concurrency|all] [case regex]
 set -euo pipefail
 agent=$(realpath "${1:-agent-build}")
 build=${2:-sim-build}
 suite=${3:-functional}
 if [[ ${KV_NETWORK_FAULTS:-0} == 1 && $# -lt 3 ]]; then suite=network; fi
 case "$suite" in
-    functional|recovery|network) label="^$suite$" ;;
+    functional|recovery|network|concurrency) label="^$suite$" ;;
     all) label='^agent$' ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
 esac

@@ -46,6 +46,8 @@ void operate(kv_agent_handle* agent, const Json& msg)
     auto result = done.get_future();
     if (op == cmd::MarkOut) {
         check(API(kv_agent_osd_out_async)(agent, completed, &done));
+    } else if (op == cmd::CrushRemove) {
+        check(API(kv_agent_osd_crush_rm_async)(agent, completed, &done));
     } else if (op == cmd::CreatePool || op == cmd::DeletePool) {
         auto pool = msg.at("pool").get<std::string>();
         auto ids = msg.at("ids").get<std::vector<int32_t>>();
@@ -81,6 +83,16 @@ void osd(int fd, const Json& msg)
     check(API(kv_agent_init)(agent.get(), &cfg, KV_OSD_AGENT_ABI_VERSION, sizeof cfg, "."));
     check(API(kv_agent_start_heartbeat)(agent.get()));
     serve(fd, [&](const Json& request) {
+        if (request.at(cmd::Op) == cmd::CheckRootEmpty) {
+            auto pool = request.at("pool").get<std::string>();
+            bool empty = false;
+            std::promise<int> done;
+            auto result = done.get_future();
+            check(API(kv_agent_is_crush_root_empty_async)(agent.get(), pool.data(), pool.size(),
+                                                          &empty, completed, &done));
+            check(result.get());
+            return empty;
+        }
         operate(agent.get(), request);
         return true;
     });

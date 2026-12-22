@@ -44,6 +44,7 @@ public:
     std::string GetClientKey() const;
     std::string CreateOsd(int id, std::string_view uuid) const;
     void MarkIn(int id) const;
+    std::vector<std::string> GetPoolNames() const;
     std::vector<OsdStatus> GetOsdStatus() const;
 
 private:

@@ -37,164 +37,14 @@
 #include <vector>
 #include "KVCluster.h"
 #include "KVNetworkFault.h"
+#include "agent_control_plane_fixture.h"
 #include "detail/CephAdminAdapter.h"
 #include "detail/Process.h"
 
 using namespace ucm::kv::simulator;
 
 namespace {
-
-class AgentControlPlaneTest : public testing::Test {
-protected:
-    KVClusterConfig config;
-    detail::Directory directory;
-    std::unique_ptr<KVCluster> cluster;
-    std::unique_ptr<detail::CephAdminAdapter> admin;
-    std::vector<std::unique_ptr<detail::Process>> clients;
-    int report_timeout = 30;
-    std::string last_view;
-
-    void TearDown() override
-    {
-        if (!HasFailure() || !admin) return;
-        for (int id : cluster->NodeIds())
-            std::cerr << "osd." << id << " pid=" << cluster->GetNode(id).Pid() << '\n';
-        std::cerr << "Last client observation: " << last_view << '\n';
-        for (auto& client : clients)
-            std::cerr << "Client pid=" << client->pid() << " running=" << client->running() << '\n';
-        try {
-            for (const auto& row : admin->GetOsdStatus()) {
-                std::cerr << "osd." << row.id << (row.up ? " UP" : " DOWN")
-                          << (row.in ? " IN" : " OUT") << '\n';
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "MON diagnostics unavailable: " << e.what() << '\n';
-        }
-    }
-
-    void SetUp() override
-    {
-        const auto* library_path = std::getenv("KV_AGENT_LIBRARY");
-        ASSERT_NE(library_path, nullptr);
-        config.agent_library = std::filesystem::canonical(library_path);
-        if (const auto* timeout = std::getenv("KV_REPORT_TIMEOUT"))
-            report_timeout = std::stoi(timeout);
-        config.convergence_timeout = report_timeout + 30;
-        cluster = std::make_unique<KVCluster>(config);
-        admin = std::make_unique<detail::CephAdminAdapter>(directory.path, config.command_timeout,
-                                                           config.shutdown_timeout);
-    }
-
-    enum class ViewFilter { kIn, kUpIn };
-
-    struct ExpectedView {
-        ExpectedView(std::initializer_list<int> node_ids) : members(node_ids) {}
-
-        std::set<int> members;
-        std::set<int> down = {};
-    };
-
-    int StartClient()
-    {
-        const auto label = "client-" + std::to_string(clients.size());
-        std::vector<std::string> args{(detail::resources() / "kv-client-agent-worker").string(),
-                                      config.agent_library.string()};
-        auto client = std::make_unique<detail::Process>(directory.path, label, args,
-                                                        config.shutdown_timeout, true);
-        detail::Json init;
-        init["host"] = admin->GetMonHost();
-        init["key"] = admin->GetClientKey();
-        init["refresh"] = 1;
-        init["fetch"] = 2;
-        client->call(init, config.request_timeout);
-        // An uninitialized OSDMap also looks like an empty namespace list.
-        detail::Json query;
-        query["epoch"] = true;
-        detail::WaitFor(config.poll_interval, config.convergence_timeout, "first OSDMap", [&] {
-            return client->call(query, config.request_timeout).get<uint64_t>() > 0;
-        });
-        clients.push_back(std::move(client));
-        return clients.back()->pid();
-    }
-
-    // Poll all observers in one pass, with one shared convergence deadline.
-    template <typename Predicate>
-    void ExpectClients(const detail::Json& query, const std::string& label, Predicate matches)
-    {
-        if (clients.empty()) StartClient();
-        detail::WaitFor(config.poll_interval, config.convergence_timeout, label, [&] {
-            for (auto& client : clients) {
-                const auto result = client->call(query, config.request_timeout);
-                last_view =
-                    label + " pid=" + std::to_string(client->pid()) + " actual=" + result.dump();
-                if (!matches(result)) return false;
-            }
-            return true;
-        });
-    }
-
-    void ExpectNamespaces(const std::set<std::string>& expected)
-    {
-        detail::Json query;
-        query["listNamespaces"] = true;
-        ExpectClients(query, "namespaces " + detail::Json(expected).dump(),
-                      [&](const detail::Json& names) {
-                          return names.size() == expected.size() &&
-                                 names.get<std::set<std::string>>() == expected;
-                      });
-    }
-
-    bool MatchesView(const detail::Json& view, const ExpectedView& expected) const
-    {
-        if (view.size() != expected.members.size()) return false;
-        for (int node_id : expected.members) {
-            const auto key = std::to_string(node_id);
-            if (!view.contains(key)) return false;
-
-            const auto& member = view.at(key);
-            const bool expected_up = expected.down.count(node_id) == 0;
-            if (member.at("up") != expected_up || member.at("in") != true) return false;
-
-            const auto& addresses = member.at("addresses");
-            const auto& node_ip = cluster->GetNode(node_id).Ip();
-            if (std::find(addresses.begin(), addresses.end(), node_ip) == addresses.end())
-                return false;
-        }
-        return true;
-    }
-
-    void ExpectView(const std::string& namespace_name, const ExpectedView& expected,
-                    ViewFilter filter = ViewFilter::kIn)
-    {
-        detail::Json query;
-        query["ns"] = namespace_name;
-        query["upOnly"] = filter == ViewFilter::kUpIn;
-        const auto label = namespace_name + (filter == ViewFilter::kIn ? " IN " : " UP+IN ") +
-                           detail::Json(expected.members).dump() +
-                           " down=" + detail::Json(expected.down).dump();
-        ExpectClients(query, label, [&](const auto& view) { return MatchesView(view, expected); });
-    }
-
-    KVNode& StartSharedPool()
-    {
-        cluster->AddGroup().CreatePool("data", 1, {"shared"});
-        cluster->AddGroup().CreatePool("data", 1, {"shared"});
-        cluster->Start();
-        ExpectView("shared", {0, 1});
-        return cluster->GetNode(0);
-    }
-
-    void ExpectMembership(const std::set<int>& members)
-    {
-        detail::WaitFor(config.poll_interval, config.convergence_timeout,
-                        "MON IN " + detail::Json(members).dump(), [&] {
-                            std::set<int> actual;
-                            for (const auto& row : admin->GetOsdStatus())
-                                if (row.in) actual.insert(row.id);
-                            return actual == members;
-                        });
-    }
-};
+using agent_test::AgentControlPlaneTest;
 
 class AgentRecoveryTest : public AgentControlPlaneTest {
 protected:
@@ -262,27 +112,27 @@ TEST_F(AgentControlPlaneTest, NamespaceIsolation)
 {
     auto& group = cluster->AddGroup();
     group.CreatePool("alpha", 2, {"images"});
-    group.CreatePool("beta", 1, {"videos"});
+    group.CreatePool("beta", 2, {"videos"});
     cluster->Start();
 
     ExpectView("images", {0, 1});
-    ExpectView("videos", {2});
+    ExpectView("videos", {2, 3});
 }
 
 TEST_F(AgentControlPlaneTest, MemberOut)
 {
-    cluster->AddGroup().CreatePool("alpha", 3, {"images"});
+    cluster->AddGroup().CreatePool("alpha", 4, {"images"});
     cluster->Start();
-    ExpectView("images", {0, 1, 2});
+    ExpectView("images", {0, 1, 2, 3});
 
     // OUT leaves the other members available.
     cluster->GetNode(1).MarkOut();
-    ExpectMembership({0, 2});
-    ExpectView("images", {0, 2});
+    ExpectMonInOsds({0, 2, 3});
+    ExpectView("images", {0, 2, 3});
 
     cluster->GetNode(1).MarkIn();
-    ExpectMembership({0, 1, 2});
-    ExpectView("images", {0, 1, 2});
+    ExpectMonInOsds({0, 1, 2, 3});
+    ExpectView("images", {0, 1, 2, 3});
 }
 
 TEST_F(AgentControlPlaneTest, ExpandAndShrink)
@@ -296,9 +146,9 @@ TEST_F(AgentControlPlaneTest, ExpandAndShrink)
 
     // A second group can expose the same pool and namespace.
     auto& second = cluster->AddGroup();
-    second.CreatePool("data", 1, {"shared"});
+    second.CreatePool("data", 2, {"shared"});
     cluster->Start();
-    ExpectView("shared", {0, 1, 2});
+    ExpectView("shared", {0, 1, 2, 3});
 
     second.DeletePool("data");
     ExpectView("shared", {0, 1});
@@ -312,42 +162,42 @@ TEST_F(AgentControlPlaneTest, SharedPoolsAndIsolatedNamespaces)
 {
     auto& first = cluster->AddGroup();
     first.CreatePool("data", 2, {"images", "videos"});
-    first.CreatePool("backup", 1, {"archive"});
+    first.CreatePool("backup", 2, {"archive"});
     auto& second = cluster->AddGroup();
-    second.CreatePool("data", 1, {"videos", "images"});
+    second.CreatePool("data", 2, {"videos", "images"});
     cluster->Start();
 
     ExpectNamespaces({"images", "videos", "archive"});
-    ExpectView("images", {0, 1, 3});
-    ExpectView("videos", {0, 1, 3});
-    ExpectView("archive", {2});
+    ExpectView("images", {0, 1, 4, 5});
+    ExpectView("videos", {0, 1, 4, 5});
+    ExpectView("archive", {2, 3});
 
     second.DeletePool("data");
     ExpectView("images", {0, 1});
     ExpectView("videos", {0, 1});
-    ExpectView("archive", {2});
+    ExpectView("archive", {2, 3});
 }
 
 TEST_F(AgentControlPlaneTest, LastPoolRecreated)
 {
     auto& group = cluster->AddGroup();
-    group.CreatePool("data", 1, {"images"});
+    group.CreatePool("data", 2, {"images"});
     cluster->Start();
-    ExpectView("images", {0});
+    ExpectView("images", {0, 1});
 
     // An empty IN view alone would also match a pool whose members are OUT.
     group.DeletePool("data");
     clients.clear();
     ExpectNamespaces({});
     ExpectView("images", {});
-    ExpectMembership({});
+    ExpectMonInOsds({});
 
-    group.CreatePool("data", 1, {"images"});
+    group.CreatePool("data", 2, {"images"});
     cluster->Start();
     clients.clear();
     ExpectNamespaces({"images"});
-    ExpectView("images", {1});
-    ExpectMembership({1});
+    ExpectView("images", {2, 3});
+    ExpectMonInOsds({2, 3});
 }
 
 TEST_F(AgentControlPlaneTest, ClientBeforeNodes)
@@ -358,63 +208,61 @@ TEST_F(AgentControlPlaneTest, ClientBeforeNodes)
     ExpectView("unknown", {});
     cluster->AddNode().Start();
     EXPECT_TRUE(clients.front()->running());
-    ExpectMembership({0});
+    ExpectMonInOsds({0});
 }
 
 TEST_F(AgentControlPlaneTest, ClientsJoinAndRestart)
 {
     auto& first = cluster->AddGroup();
-    first.CreatePool("data", 1, {"shared"});
+    first.CreatePool("data", 2, {"shared"});
     cluster->Start();
-    ExpectView("shared", {0});
+    ExpectView("shared", {0, 1});
     ExpectView("unknown", {});
 
     const int early_pid = clients.front()->pid();
     const int late_pid = StartClient();
     ASSERT_NE(early_pid, late_pid);
-    ExpectView("shared", {0});
+    ExpectView("shared", {0, 1});
 
     auto& second = cluster->AddGroup();
-    second.CreatePool("data", 1, {"shared"});
+    second.CreatePool("data", 2, {"shared"});
     cluster->Start();
-    ExpectView("shared", {0, 1});
+    ExpectView("shared", {0, 1, 2, 3});
 
     clients.pop_back();
     second.DeletePool("data");
-    ExpectView("shared", {0});
+    ExpectView("shared", {0, 1});
     ASSERT_NE(StartClient(), late_pid);
-    ExpectView("shared", {0});
+    ExpectView("shared", {0, 1});
     EXPECT_EQ(clients.front()->pid(), early_pid);
 }
 
 TEST_F(AgentControlPlaneTest, AllMembersOutAndBack)
 {
     auto& first = StartSharedPool();
-    auto& second = cluster->GetNode(1);
     first.MarkOut();
-    ExpectMembership({1});
-    ExpectView("shared", {1});
+    ExpectMonInOsds({1, 2, 3});
+    ExpectView("shared", {1, 2, 3});
 
-    second.MarkOut();
-    ExpectMembership({});
+    for (int id : {1, 2, 3}) cluster->GetNode(id).MarkOut();
+    ExpectMonInOsds({});
     clients.clear();
     ExpectView("shared", {});
     ExpectView("shared", {}, ViewFilter::kUpIn);
     ExpectNamespaces({"shared"});
 
-    first.MarkIn();
-    second.MarkIn();
-    ExpectMembership({0, 1});
+    for (int id : cluster->NodeIds()) cluster->GetNode(id).MarkIn();
+    ExpectMonInOsds({0, 1, 2, 3});
     clients.clear();
-    ExpectView("shared", {0, 1});
+    ExpectView("shared", {0, 1, 2, 3});
 }
 
 TEST_F(AgentRecoveryTest, GroupFailureAndStaggeredRecovery)
 {
     cluster->AddGroup().CreatePool("data", 2, {"shared"});
-    cluster->AddGroup().CreatePool("data", 1, {"shared"});
+    cluster->AddGroup().CreatePool("data", 2, {"shared"});
     cluster->Start();
-    ExpectView("shared", {0, 1, 2});
+    ExpectView("shared", {0, 1, 2, 3});
 
     // Stop the whole group before waiting for a single timeout window.
     auto& first = cluster->GetNode(0);
@@ -432,15 +280,13 @@ TEST_F(AgentRecoveryTest, GroupFailureAndStaggeredRecovery)
 TEST_F(AgentRecoveryTest, AllMembersDownAndBack)
 {
     auto& first = StartSharedPool();
-    auto& second = cluster->GetNode(1);
-    first.StopHeartbeat();
-    second.StopHeartbeat();
+    for (int id : cluster->NodeIds()) cluster->GetNode(id).StopHeartbeat();
     // With no live source, validate cold snapshots on each side of the gap.
-    ExpectDown({0, 1}, Observer::kFresh);
+    ExpectDown({0, 1, 2, 3}, Observer::kFresh);
 
     first.StartHeartbeat();
-    ExpectDown({1}, Observer::kFresh);
-    second.StartHeartbeat();
+    ExpectDown({1, 2, 3}, Observer::kFresh);
+    for (int id : {1, 2, 3}) cluster->GetNode(id).StartHeartbeat();
     ExpectDown({});
 }
 
@@ -452,7 +298,7 @@ TEST_F(AgentRecoveryTest, AutoOutAndRejoin)
     node.StopHeartbeat();
     ExpectNodeZero(State::kDownIn);
     ExpectNodeZero(State::kDownOut, std::stoi(interval) + 30);
-    ExpectView("shared", {1});
+    ExpectView("shared", {1, 2, 3});
 
     // Start() would force IN. Let MON decide when the Agent sends its boot message.
     node.StartHeartbeat();
@@ -467,7 +313,7 @@ TEST_F(AgentRecoveryTest, ManualOutAndAutomaticRejoin)
 
     node.MarkOut();
     ExpectNodeZero(State::kUpOut);
-    ExpectView("shared", {1});
+    ExpectView("shared", {1, 2, 3});
 
     node.StopHeartbeat();
     ExpectNodeZero(State::kDownOut);
