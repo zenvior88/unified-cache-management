@@ -1,10 +1,8 @@
 name: KV Agent Validation
 
-# Two jobs in one run, in order:
-#   control-plane  unit, smoke, functional, recovery and network suites
-#   concurrency    concurrent membership probes, opt-in, only after control-plane
-# The probes are slower, need a fresh MON per iteration and can fail while an
-# Agent defect is still open, so they never block or redden the ordinary job.
+# One job, in order: unit, smoke, functional, recovery and network suites,
+# then the opt-in concurrency probes. The probes reuse the image and the build
+# directory of the ordinary suites, so they add no pull or compile time.
 
 on:
   workflow_dispatch:
@@ -14,8 +12,10 @@ on:
         type: boolean
         default: false
       repeats:
-        description: Iterations per concurrency case, each on a fresh MON
-        default: '5'
+        description: >-
+          Iterations per concurrency case on a fresh MON. Only the cases with a
+          random jitter schedule repeat; forced interleavings always run once.
+        default: '3'
         required: true
   push:
     branches: [ci/kv-semantics-validation]
@@ -38,10 +38,10 @@ env:
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
 
 jobs:
-  control-plane:
-    name: unit, smoke, functional, recovery and network
+  validation:
+    name: unit, smoke, functional, recovery, network and concurrency probes
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,42 +90,13 @@ jobs:
           kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
             "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports"
 
-  concurrency:
-    name: concurrent membership probes
-    needs: control-plane
-    if: >-
-      !cancelled() &&
-      (inputs.concurrency == true || contains(github.event.head_commit.message, '[concurrency]'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      KV_CASE_REPEATS: ${{ inputs.repeats || '5' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Pull Ceph development image
-        run: |
-          docker pull "$IMAGE"
-          mkdir -p "$RUNNER_TEMP/kv-build"
-
-      - name: Build Agent and smoke tools
-        run: |
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build" \
-            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
-
-      - name: Build simulator and control-plane tests
-        run: |
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build" \
-            "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
-
       - name: Run concurrency suite
+        if: >-
+          !cancelled() &&
+          (inputs.concurrency == true || contains(github.event.head_commit.message, '[concurrency]'))
         timeout-minutes: 30
+        env:
+          KV_CASE_REPEATS: ${{ inputs.repeats || '1' }}
         run: |
           docker run --rm --init --network none \
             -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \

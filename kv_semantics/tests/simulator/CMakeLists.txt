@@ -77,6 +77,11 @@ if(BUILD_TESTING)
         gtest_add_tests(TARGET "${launcher}" SOURCES ${sources}
             EXTRA_ARGS "$<TARGET_FILE:agent_control_plane_test>" TEST_LIST cases)
         foreach(case IN LISTS cases)
+            if(case MATCHES "[.]DISABLED_")
+                # Registered so the case stays discoverable, but never run.
+                set_tests_properties("${case}" PROPERTIES DISABLED TRUE)
+                continue()
+            endif()
             if(case MATCHES "^AgentControlPlaneTest[.]")
                 set(labels functional)
             elseif(case MATCHES "^AgentRecoveryTest[.]")

@@ -164,10 +164,10 @@ Every selected case runs at least once. CTest does not stop on the first
 failure, so all cases report their own result and the run ends with the full
 failure list.
 
-Set KV_CASE_REPEATS to rerun a case on a fresh MON per iteration. A case stops
-at its first failing iteration and reports that iteration and its seed, so a
-deterministic defect costs one run instead of N. Replay one iteration with a
-single seed:
+Set KV_CASE_REPEATS to rerun a case on a fresh MON per iteration. Only the
+cases with a random jitter schedule repeat; the cases that force their
+interleaving always run once. A case stops at its first failing iteration and
+reports that iteration and its seed. Replay one iteration with a single seed:
 
 ```sh
 KV_JITTER_SEED=42 KV_CASE_REPEATS=1 \

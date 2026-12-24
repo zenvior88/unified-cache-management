@@ -56,6 +56,20 @@ repeats=${KV_CASE_REPEATS:-1}
 [[ $repeats =~ ^[1-9][0-9]*$ ]] || { echo "Invalid KV_CASE_REPEATS: $repeats" >&2; exit 2; }
 base_seed=${KV_JITTER_SEED:-}
 
+# Only a random jitter schedule can fail intermittently. The other cases force
+# their interleaving, so repeating them would rerun the same schedule.
+case "$filter" in
+    --gtest_filter=AgentConcurrencyTest.ConcurrentGroupCreation | \
+        --gtest_filter=AgentConcurrencyTest.ConcurrentMemberRotation | \
+        --gtest_filter=AgentConcurrencyTest.FullMemberRotation) ;;
+    *)
+        if (( repeats > 1 )); then
+            echo "$filter: forced interleaving, running once instead of $repeats times"
+        fi
+        repeats=1
+        ;;
+esac
+
 for ((iteration = 1; iteration <= repeats; ++iteration)); do
     if [[ -n $base_seed ]]; then
         export KV_JITTER_SEED=$((base_seed + iteration - 1))
