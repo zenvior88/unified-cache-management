@@ -104,7 +104,7 @@ void KVCluster::RemoveNode(int id)
 void KVCluster::PrepareNodes()
 {
     for (auto& [id, node] : nodes)
-        if (!node->IsRunning()) node->StartWorker(false);
+        if (!node->IsRunning()) node->StartNode(false);
 }
 
 void KVCluster::Start()

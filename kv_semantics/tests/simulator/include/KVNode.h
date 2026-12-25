@@ -30,6 +30,7 @@
 
 namespace ucm::kv::simulator {
 class KVCluster;
+class KVDataPlane;
 namespace detail {
 class Process;
 }
@@ -37,26 +38,43 @@ class Process;
 class KVNode {
 public:
     ~KVNode();
+
+    // Node level: the node identity with both of its execution bodies. The data
+    // plane comes up with the Agent the first time the node starts, and again
+    // after a node level stop. Afterwards the two are independent: this never
+    // touches a data plane that an execution body level fault took down.
     void Start();
     void Stop();
-    void AddToCluster();
-    void RemoveFromCluster();
     void Restart();
+
+    // Execution body level, Agent only: the data plane of the node keeps its
+    // store, stays reachable and keeps the serving set it was last given.
+    void RestartAgent();
+    void Kill();
     void Suspend();
     void Resume();
-    void Kill();
     void StartHeartbeat();
     void StopHeartbeat();
     void MarkIn();
     void MarkOut();
+
+    void AddToCluster();
+    void RemoveFromCluster();
     bool IsRunning() const;
     int Pid() const;
     int Id() const { return id; }
     const std::string& Ip() const { return ip; }
 
+    // Execution body level, data plane only: it shares the node id and the node
+    // IP, and answers on the control port plus ten. It can be started, stopped,
+    // crashed or restarted while the Agent keeps running, and it keeps serving
+    // the namespaces it was last given.
+    KVDataPlane& DataPlane();
+
 private:
     friend class KVCluster;
     friend class KVGroup;
+    void StartNode(bool markIn);
     void StartWorker(bool markIn);
     std::string pool;
     std::vector<std::string> namespaces;
@@ -68,6 +86,10 @@ private:
     int id;
     std::string ip, uid, key;
     std::unique_ptr<detail::Process> worker;
+    std::unique_ptr<KVDataPlane> dataPlane;
+    // True while the node is down as a whole, so the next node level start
+    // brings the data plane back with the Agent.
+    bool nodeDown = true;
 };
 
 }  // namespace ucm::kv::simulator

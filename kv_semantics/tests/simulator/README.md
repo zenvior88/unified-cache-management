@@ -4,7 +4,27 @@ The Linux C++17 test library runs one Agent per process. Each node gets
 a unique loopback IP and a stable integer ID. The client observer runs
 in a separate process. Tests use the public Agent ABI to change resources
 and read the resulting views from the Client Agent. Groups describe the requested topology. Tests read live membership from MON
-and the Client Agent. The simulator does not implement KV I/O.
+and the Client Agent.
+
+## Data plane
+
+The simulator also acts as the storage side of the KV data path: a self
+contained SQE/CQE codec, a per node and namespace in-memory store, and an
+in-memory backend that answers a real `kv::KvClient` through a thin
+`kv::TransProvider` adapter. `KVNamespace` is the data-plane subject: a name,
+the id the client derives from that name, the nodes that serve it, and `Put`,
+`Get`, `Exists` and `Erase`. Ceph publishes the view; it is not on the IO path.
+
+Every node also has a data-plane process of its own (`KVNode::DataPlane()`),
+which shares the node id and the node IP and answers on the control port plus
+ten. It fails without taking the Agent with it, and the Agent fails without
+taking IO with it. `KVNamespace` reaches those processes over a socket
+transport; see [data-plane-node-process.md](docs/data-plane-node-process.md).
+
+Build it with `-DKV_DATAPLANE_STUB=ON` (core unit tests and the protocol
+contract test, label `io-stub`) and with `-DKV_DATAPLANE_STUB=ON
+-DKV_DATAPLANE_ADAPTER=ON -DKV_DATAPLANE_KV_CLIENT_LIB=<libkv_client.so>`
+(data-plane tests, label `io-dataplane`).
 
 ## Use in a live test
 

@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 #include "KVCluster.h"
+#include "KVDataPlane.h"
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
 #include "detail/Process.h"
@@ -61,18 +62,40 @@ bool IsReady(const std::vector<detail::OsdStatus>& rows, int id, std::string_vie
 KVNode::KVNode(KVCluster& owner, int id, std::string address)
     : cluster(owner), id(id), ip(std::move(address))
 {
+    const auto& config = cluster.config;
+    dataPlane = std::make_unique<KVDataPlane>(
+        KVDataPlane::Config{id, ip, config.port, cluster.directory->path, config.shutdown_timeout,
+                            config.request_timeout});
 }
 
-KVNode::~KVNode() = default;
+KVNode::~KVNode()
+{
+    // A node never outlives its execution bodies: nothing may keep listening on
+    // the data port of a node that is gone.
+    worker.reset();
+    dataPlane->Stop();
+}
 bool KVNode::IsRunning() const { return worker && worker->running(); }
 int KVNode::Pid() const { return IsRunning() ? worker->pid() : -1; }
+KVDataPlane& KVNode::DataPlane() { return *dataPlane; }
 detail::Process& KVNode::Worker()
 {
     if (!IsRunning()) throw std::logic_error("Node is not running");
     return *worker;
 }
 
-void KVNode::Start() { StartWorker(true); }
+void KVNode::Start() { StartNode(true); }
+
+void KVNode::StartNode(bool markIn)
+{
+    // The data plane comes up with the Agent the first time the node starts and
+    // after a node level stop. An execution body level fault never brings it
+    // back here: the Agent and the data plane are independent from then on.
+    const bool bringDataPlane = nodeDown;
+    StartWorker(markIn);
+    if (bringDataPlane && KVDataPlane::Available()) { dataPlane->Start(); }
+    nodeDown = false;
+}
 
 void KVNode::StartWorker(bool markIn)
 {
@@ -196,15 +219,31 @@ void KVNode::RemoveFromCluster()
     sync.Process(id, stage::RemoveEnd);
 }
 
-void KVNode::Stop() { worker.reset(); }
+// Node level: the whole node goes down, so nothing of it keeps listening.
+void KVNode::Stop()
+{
+    worker.reset();
+    dataPlane->Stop();
+    nodeDown = true;
+}
 void KVNode::Restart()
 {
     Stop();
     Start();
 }
 
+// Execution body level: only the Agent goes down and comes back. The data
+// plane of the node keeps its store and stays reachable.
+void KVNode::RestartAgent()
+{
+    worker.reset();
+    StartWorker(true);
+}
+
 void KVNode::Suspend() { Worker().Signal(SIGSTOP); }
 void KVNode::Resume() { Worker().Signal(SIGCONT); }
+// Only the Agent dies: the data plane keeps serving IO with the serving set it
+// was last given, which is what a management-plane failure looks like.
 void KVNode::Kill()
 {
     Worker().Signal(SIGKILL);

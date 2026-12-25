@@ -755,7 +755,13 @@ def test_lint_workflow_reports_required_checks_when_work_is_skipped() -> None:
     for name in ("cpp-linter", "py-linter", "cpp_gtest"):
         assert jobs[name].get("name", name) == name
     for name, job in jobs.items():
-        assert job["if"] == "${{ inputs.run_checks }}", name
+        condition = job["if"]
+        if name in ("cpp_gtest", "cpp_v2_gtest"):
+            # These two may be skipped on a test push with [skip-cpp-gtest].
+            assert "inputs.run_checks" in condition, name
+            assert "[skip-cpp-gtest]" in condition, name
+            continue
+        assert condition == "${{ inputs.run_checks }}", name
 
     # Push checks keep running without having to provide the new input.
     push = _load("push-check.yml")["jobs"]["lint-and-unit-tests"]
