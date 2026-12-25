@@ -58,6 +58,8 @@ bool GetBoolAttr(const std::unordered_map<std::string, std::string>& attrs, cons
 
 bool ApplyTransportBufferConfigField(TransportConfig& config, const std::string& key,
                                      const std::string& value);
+bool ApplyTransportQpNumConfigField(TransportConfig& config, const std::string& key,
+                                    const std::string& value);
 bool ApplyTransportIoNumConfigField(TransportConfig& config, const std::string& key,
                                     const std::string& value);
 bool ApplyTransportCompletionConfigField(TransportConfig& config, const std::string& key,
@@ -66,6 +68,17 @@ bool ApplyTransportProviderConfigField(TransportConfig& config, const std::strin
                                        const std::string& value);
 bool ApplyTransportDeviceConfigField(TransportConfig& config, const std::string& key,
                                      const std::string& value);
+
+// Connection reliability config sections (retry / recovery / connection).
+// Keys are section prefixed, e.g. "retry.busy_retry_count". Unparsable numeric
+// values are stored as marker values that the matching Validate() call
+// rejects with INVALID_ARGUMENT (no silent fallback to defaults).
+bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& key,
+                                    const std::string& value);
+bool ApplyTransportRecoveryConfigField(TransportConfig& config, const std::string& key,
+                                       const std::string& value);
+bool ApplyTransportConnectionConfigField(TransportConfig& config, const std::string& key,
+                                         const std::string& value);
 
 NodeEndpoint ParseTransportEndpoint(const std::string& value);
 

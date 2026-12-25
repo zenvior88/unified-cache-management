@@ -133,6 +133,7 @@ const char* TransProviderBackendName(kv::TransProviderType providerType)
         case kv::TransProviderType::AIV: return "aiv";
         case kv::TransProviderType::AICPU: return "aicpu";
         case kv::TransProviderType::CPU: return "cpu";
+        case kv::TransProviderType::CPU_ROCE: return "cpu_roce";
         case kv::TransProviderType::HCCP_KV_OVER_ROCE: return "hccp_kv_over_roce";
         case kv::TransProviderType::UNSUPPORTED: return "unsupported";
     }
@@ -147,6 +148,7 @@ kv::TransProviderType ParseTransProviderBackend(std::string backend)
     if (backend == "AIV") { return kv::TransProviderType::AIV; }
     if (backend == "AICPU") { return kv::TransProviderType::AICPU; }
     if (backend == "CPU") { return kv::TransProviderType::CPU; }
+    if (backend == "CPU_ROCE" || backend == "CPU-ROCE") { return kv::TransProviderType::CPU_ROCE; }
     if (backend == "HCCP_KV_OVER_ROCE" || backend == "HCCP") {
         return kv::TransProviderType::HCCP_KV_OVER_ROCE;
     }
@@ -245,6 +247,11 @@ bool TryGetStringLike(const Detail::Dictionary& inConfig, const std::string& key
 constexpr std::string_view kRoceTransportKeys[] = {
     "asu_roce_hca_name",
     "asu_roce_hca_port",
+    // Short aliases the CPU IO data path documentation uses.
+    "asu_roce_port",
+    "asu_gid_index",
+    "asu_ioq_depth",
+    "asu_max_inflight_kv_per_qp",
     "asu_roce_gid_index",
     "asu_roce_sq_depth",
     "asu_roce_rq_depth",
@@ -268,6 +275,10 @@ constexpr std::string_view kRoceTransportKeys[] = {
 // value reaches the transport provider.
 constexpr std::size_t kAsuKeyPrefixLength = std::string_view("asu_").size();
 
+// The RoCE protocol lists the queue pairs of a link in a u8 count with 32 entries, so
+// asu_qp_num above this value can never be honoured; the provider rejects it as well.
+constexpr std::uint64_t kMaxQpNumPerLink = 32;
+
 void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlKey,
                     const std::string& attrKey, Config& config)
 {
@@ -289,6 +300,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.completionPollSpinLimit =
         static_cast<std::size_t>(config.completionPollSpinLimit);
     transportConfig.maxInflightBytes = config.maxInflightBytes;
+    if (config.transportQpNum > 0) {
+        transportConfig.qpNum = static_cast<std::uint32_t>(config.transportQpNum);
+    }
     transportConfig.providerType = config.transProviderType;
 
     // Set for all backends including fake
@@ -315,6 +329,14 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     // The provider reads these attributes; backends that do not know a key ignore it.
     for (const auto& entry : config.roceAttrs) {
         transportConfig.attrs[entry.first] = entry.second;
+    }
+
+    if (config.transProviderType == kv::TransProviderType::CPU ||
+        config.transProviderType == kv::TransProviderType::CPU_ROCE) {
+        // The CPU data path asks the store to answer with an RDMA send: the SQE
+        // carries no response buffer and the provider publishes the completion
+        // into the flag buffer itself.
+        transportConfig.attrs["send_response"] = "true";
     }
 
     if (config.transProviderType == kv::TransProviderType::HCCP_KV_OVER_ROCE) {
@@ -699,6 +721,7 @@ private:
         inConfig.GetNumber("asu_client_max_inflight_tasks", config.clientMaxInflightTasks);
         inConfig.Get("asu_use_batch_io_for_single_key", config.useBatchIoForSingleKey);
         inConfig.GetNumber("asu_transport_max_inflight_tasks", config.transportMaxInflightTasks);
+        inConfig.GetNumber("asu_qp_num", config.transportQpNum);
         inConfig.GetNumber("asu_completion_poll_spin_limit", config.completionPollSpinLimit);
         inConfig.GetNumber("asu_max_inflight_bytes", config.maxInflightBytes);
         inConfig.GetNumbers("gpu_kv_buffer_addrs", config.gpuKvBufferAddrs);
@@ -869,13 +892,19 @@ private:
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
-        // The provider refuses to guess a GID table entry, so a cpu backend
-        // without the index would only fail on the first connection attempt.
-        if (config.transProviderType == kv::TransProviderType::CPU &&
-            config.roceAttrs.find("roce_gid_index") == config.roceAttrs.end()) {
-            return Status::InvalidParam(
-                "asu_roce_gid_index is required when asu_trans_provider_backend is cpu (the "
-                "provider does not choose a GID automatically)");
+        // The store configuration keeps an explicit GID entry for the cpu
+        // backends.  The short documentation alias reaches roceAttrs under its
+        // own name, so both spellings have to satisfy the check.
+        if (config.transProviderType == kv::TransProviderType::CPU ||
+            config.transProviderType == kv::TransProviderType::CPU_ROCE) {
+            const bool hasGid = config.roceAttrs.find("roce_gid_index") != config.roceAttrs.end() ||
+                                config.roceAttrs.find("gid_index") != config.roceAttrs.end();
+            if (!hasGid) {
+                return Status::InvalidParam(
+                    "asu_roce_gid_index (or asu_gid_index) is required when "
+                    "asu_trans_provider_backend is cpu/cpu_roce (the provider does not choose a "
+                    "GID automatically)");
+            }
         }
         if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
             const auto& protocol = config.aicpuHcommProtocol;
@@ -951,6 +980,10 @@ private:
         }
         if (config.transportMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
             return Status::InvalidParam("asu_transport_max_inflight_tasks exceeds uint32 range");
+        }
+        if (config.transportQpNum > kMaxQpNumPerLink) {
+            return Status::InvalidParam("asu_qp_num must be at most {} queue pairs per link",
+                                        kMaxQpNumPerLink);
         }
         if (config.completionPollSpinLimit == 0 ||
             config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
@@ -1157,6 +1190,7 @@ private:
         UC_INFO("Set AsuStore::DeviceId to {}.", config.deviceId);
         UC_INFO("Set AsuStore::TransProviderBackend to {}.",
                 TransProviderBackendName(config.transProviderType));
+        UC_INFO("Set AsuStore::QpNum to {}.", config.transportQpNum);
         for (const auto& [key, value] : config.roceAttrs) {
             UC_INFO("Set AsuStore::TransportAttr {} to {}.", key, value);
         }

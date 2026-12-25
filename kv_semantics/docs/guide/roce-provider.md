@@ -18,8 +18,8 @@ The provider is registered as `kv::TransProviderType::CPU` and selected with
 | `GetServerCapabilities` | implemented: returns the limits the peer announced, field by field, with `queueNum` set to the number of queue pairs this link actually carries |
 | `RegisterMemory` / `UnregisterMemory` | implemented with plain verbs (`ibv_reg_mr` / `ibv_dereg_mr`) |
 | `BindMemory` | implemented for ranges some provider in the process registered: records the peer token and returns it unchanged |
-| `Send` | not implemented yet (returns `UNSUPPORTED`) |
-| `AllocThread` / `FreeThread` | no-op success: IO runs on the caller thread |
+| `Send` | implemented on the verbs backend: posts the packed SQE with an RDMA send and returns; the transport's completion loop reaps the answer the store sends back (see [Data path](#data-path-sendresponse-mode)) |
+| `AllocThread` / `FreeThread` | no-op success: `Send` runs on the calling thread and the provider creates no thread of its own |
 | `GetMemTokenId` | implemented, returns the `rkey` of the registered region |
 
 ## Link establishment
@@ -89,6 +89,51 @@ pairs and closes the socket. The request is a one-way notification, so nothing
 waits for an acknowledgement: a peer that is already gone does not fail the
 call, and the local resources are released regardless.
 
+## Data path (send/response mode)
+
+Every connection carries one data path per queue pair (`VerbsConnection`); the
+CPU posts the packed requests itself and the store answers with a two sided RDMA
+send, so no device operator is involved and the provider starts no thread.
+
+1. **Packing (client layer).** With `send_response` set in the transport attrs the
+   SQE is packed with `Rflag=0`, no response buffer address and no MR key: the
+   store must answer with a send. `asu_trans_provider_backend: cpu` (or
+   `cpu_roce`) sets the attr automatically.
+2. **Send (CPU).** `Send` validates the batch, looks up the queue pair of its
+   handle, checks that the packed request is the send/response form, and posts
+   it with an RDMA send (`IBV_WR_SEND`, signalled). It never waits for, polls or
+   sleeps on a completion queue: when every receive work request of the queue
+   pair is claimed by an outstanding answer it returns `RESOURCE_BUSY`, and a
+   failed post returns `IO_ERROR`.
+3. **Answer (store).** The store answers with one two sided send carrying the
+   completion record: the sixteen byte CQE header (cid and the fifteen bit status
+   in the third dword) followed by the result buffer, which is the layout of the
+   store appliance's `recv_data_block`.
+4. **Completion (CPU).** The transport's completion loop calls
+   `TransProvider::PollCompletion()`; the provider drains the completion queues of
+   every link, matches each answer to its request by `cid` (answers are not
+   ordered like the requests), copies the record into the flag buffer the caller
+   polls and only then reposts the receive buffer. The cid/status dword is stored
+   last with release semantics, which is exactly what
+   `ProtocolManager::PollResponseCid` waits for, so the upper layers are
+   unchanged.
+
+One receive work request covers one outstanding answer, so the receive depth
+(`asu_roce_rq_depth`, 64 by default) is the per queue pair limit of requests in
+flight. The ring is posted in full when the connection is established and each
+slot is reposted as soon as its answer has been copied out.
+
+Failures are reported through the normal path: a failed post fails only that
+batch with `IO_ERROR` (the client then reports the channel), a failed or
+unpostable completion marks the queue pair as failed so the next `Send` on it
+returns `CONNECTION_ERROR` and the transport rebuilds the channel, and an answer
+that never arrives is retired by the task timeout of the transport. A request
+whose `cid` is already in flight, or whose cid is zero, is refused instead of
+being allowed to cross answers.
+
+`kernelCount` and `quietCount` are accepted and ignored: the CPU path signals
+every send and reaps every completion, so there is no kernel launch to tune.
+
 ## Relation to `link_protocol`
 
 `kv_semantics/src/trans/proto/link_protocol.{h,cc}` describes an older RDMA-CM
@@ -109,14 +154,58 @@ them into `TransportConfig::attrs` as `roce_*`.
 | `asu_roce_oob_bind_ip` | local IP | address the server binds |
 | `asu_roce_oob_connect_timeout_ms` | `3000` | TCP connect/accept timeout |
 | `asu_roce_handshake_timeout_ms` | `5000` | timeout of every message exchange |
-| `asu_roce_hca_name` | first device | HCA to open, for example `mlx5_0` |
-| `asu_roce_hca_port` | `1` | port of the HCA |
-| `asu_roce_gid_index` | required | GID table index to use; there is no automatic selection. Ask the fabric owner for the index whose GID carries the store address. |
-| `asu_roce_sq_depth` / `asu_roce_rq_depth` / `asu_roce_cq_depth` | `256` / `64` / `512` | queue sizes |
+| `asu_roce_hca_name` | from the route | adapter to open, for example `mlx5_0`; empty means the adapter that carries the local address the route to the store picks |
+| `asu_roce_hca_port` (alias `asu_roce_port`) | `1` | port of the adapter; when the adapter is resolved automatically, the first active port whose GID carries that local address wins |
+| `asu_qp_num` | `1` | queue pairs to request per link; the handshake keeps the smaller of this and what the store accepts, and never more than 32 |
+| `asu_roce_gid_index` (alias `asu_gid_index`) | from the route | GID table index to use; empty means "the GID that carries the local address the route to the store picks". The store configuration still requires it explicitly for the cpu backend |
+| `asu_roce_sq_depth` / `asu_roce_rq_depth` (alias `asu_ioq_depth`) / `asu_roce_cq_depth` | `256` / `64` / `512` | queue sizes; `asu_roce_rq_depth` bounds the requests in flight per queue pair |
+| `asu_max_inflight_kv_per_qp` | receive depth | further caps the requests in flight per queue pair; the value the store advertises as `ioq_depth` caps it as well |
 | `asu_roce_inline_threshold` | `0` | inline data size per send |
 | `asu_roce_sl`, `asu_roce_traffic_class` | `3`, `104` | service level and traffic class |
 | `asu_roce_qp_timeout`, `asu_roce_retry_cnt`, `asu_roce_rnr_retry`, `asu_roce_min_rnr_timer` | `17`, `7`, `7`, `12` | retransmission timers |
 | `asu_roce_qp_rd_atom` | `16` | outstanding read/atomic limit this end posts; the responder side accepts what the peer advertises, capped by the adapter |
+
+The store always has the last word on capacity. When it accepts fewer queue
+pairs, a smaller batch depth, a lower inflight limit or a smaller MTU and read
+/atomic depth than configured, the effective value is the smaller of the two and
+the code logs a `WARN` naming the key, the configured value and the value the
+store allowed. The connection itself still succeeds.
+
+## Choosing the adapter and the GID
+
+Neither the adapter nor the GID table index has to be configured. Before the
+out-of-band TCP connection is opened, the provider asks the kernel which local
+IPv4 address it would source a connection to the store from (a UDP socket is
+connected, so the routing table answers without a packet leaving the host), then
+lists every active RoCEv2 GID of the host and picks the one that carries that
+address. The chosen `(adapter, port, GID)` becomes the identity of the provider:
+the queue pairs, the registrations and every later link reuse it.
+
+The rules, in order:
+
+1. A configured `asu_roce_hca_name` and `asu_roce_gid_index` are used as they
+   are; the automatic pass only runs when one of them is missing.
+2. `asu_roce_hca_port`, when set, restricts the search to that port. Without it,
+   every active port of every adapter is a candidate.
+3. `asu_roce_gid_index` narrows the search instead of being overwritten: only a
+   GID with that table index is a candidate, even when the adapter is left
+   open. A value that no active port carries fails the connection with the
+   candidates that were seen, rather than silently using another GID.
+4. The local address the route picked has to be carried by the GID. When nothing
+   matches, the connection fails with the candidates it saw, for example
+   `no RoCEv2 GID carries the local address 10.0.0.1; available: mlx5_0/1@3 (10.0.0.9)`.
+5. Without an address to match on - a store address that is not an IPv4 literal,
+   or a route the host cannot resolve - a single candidate is accepted, and more
+   than one is reported as ambiguous instead of guessed: a wrong adapter only
+   surfaces much later as a queue pair that never reaches the store. An IPv4
+   store address the host has no route to fails with `no route to the store
+   address ...` and the OS error, because no choice of adapter would help.
+
+`asu_roce_local_ip` still wins when it is set: that address is the one the GID
+has to carry, and the route lookup is skipped. Memory registration needs the
+identity too, so it settles it the same way when nothing has settled it yet: a
+provider that only registers memory uses the first su_ips entry of its own
+configuration, and adopts the only open device when that route leads nowhere.
 
 Numeric values are range checked against the field widths of the verbs
 attributes and of the protocol tables. A value that is not a number, or that
@@ -144,9 +233,10 @@ cmake --build build -j
 ctest --test-dir build -j8
 ```
 
-`BUILD_KV_CLIENT_PROVIDER_ROCE=ON` requires `infiniband/verbs.h` and
-`libibverbs` (package `libibverbs-dev`); configuration fails with a clear
-message when they are missing.
+`BUILD_KV_CLIENT_PROVIDER_ROCE=ON` (or `BUILD_KV_CLIENT_PROVIDER_CPU_ROCE=ON`,
+which builds the same data path under the CPU IO name) requires
+`infiniband/verbs.h` and `libibverbs` (package `libibverbs-dev`); configuration
+fails with a clear message when they are missing.
 
 The provider itself is always compiled. Only its device half has two
 implementations: `roce_verb_qp.cc` when the option is on, and
@@ -193,11 +283,12 @@ one protection domain, while a deployment that drives several adapters - one per
 NUMA node, say - gets one device per triple instead of fighting over a single
 one. The GID belongs to the identity because the index of the local address ends
 up in the global route header of every queue pair, so two providers that only
-differ by `asu_local_ip` must not share a port. When the configuration
-leaves `asu_roce_hca_name` empty the driver picks the adapter and the resolved
-name goes into the key, so two providers that both asked for "any adapter" still
-share one. A candidate that turns out to duplicate an open device is closed
-again, since the GID can only be read once the port has been queried.
+differ by `asu_local_ip` must not share a port. When the configuration leaves
+`asu_roce_hca_name` empty, the adapter the route resolves to is opened and its
+resolved name goes into the key, so two providers that both asked for "any
+adapter" and reach the stores through the same adapter still share one. A
+candidate that turns out to duplicate an open device is closed again, since the
+GID can only be read once the port has been queried.
 A region registered through one provider stays visible to the others: a second
 provider can bind an address the first one registered, and `GetMemTokenId`
 resolves the handle from either. The handle space is shared as well, so handles
@@ -220,6 +311,20 @@ the same backend: a region registered with the simulated backend has no access
 record for a `verbs` provider to address, and a real region must not have its
 `rkey` replaced by a synthetic token, so a mismatch is refused with
 `UNSUPPORTED` as well.
+
+The identity does not have to come from a link. A provider settles it the first
+time anything needs it, so a client that keeps registration on one provider and
+links on another still gets a usable protection domain: a link asks the route of
+its peer address, while a provider that only registers memory uses the first
+su_ips entry its configuration was built with. When that route leads nowhere,
+the provider adopts the only device another provider in the process already
+opened; more than one is reported with the triples and with the knobs that settle
+it (su_roce_hca_name, su_roce_gid_index), because guessing would register
+memory on an adapter the links do not use. The invariant stays the same: one
+provider instance is one (adapter, port, GID), and the memory it registers has to
+live on the adapter its links use. Store addresses spread over two adapters
+cannot be served by one registration, which needs one provider - or one token per
+adapter - per adapter.
 
 ## Server side concurrency
 
@@ -257,7 +362,22 @@ Verified:
 - clean failures when the peer is missing or the request exceeds the 32
   queue pair table;
 - memory registration and release bookkeeping (`CpuKvOverRoceMemoryTest`), with
-  and without a usable handle.
+  and without a usable handle;
+- the adapter and GID selection (`RoceSelectTest`, `RoceRouteTest`): the route
+  source lookup of a loopback peer, the address match, the adapter and port
+  filters, and the refusal to guess between several candidates;
+- the data path codec without hardware (`CpuKvOverRoceIoWireTest`): the packed
+  SQE is described, its writeback flag is reported, the response sizing matches
+  the flag buffer the client reserved, and a completion record is published into
+  the flag buffer without writing past its slot;
+- the data path bookkeeping against a fake queue pair
+  (`CpuKvOverRoceVerbsConnectionTest`): the receive ring is posted in full, a
+  full ring reports `RESOURCE_BUSY`, a failed post reports `IO_ERROR` and gives
+  its slot back, answers are matched by cid although they arrive out of order,
+  the record is copied before the slot is reposted, and a failed completion or
+  repost marks the connection as failed;
+- `Send` on the simulated backend reports `UNSUPPORTED` per batch, and an unknown
+  connection handle is rejected with `INVALID_ARGUMENT` before anything is sent.
 
 Not verified yet (needs two nodes with RoCE NICs):
 
@@ -265,10 +385,23 @@ Not verified yet (needs two nodes with RoCE NICs):
 
 - the verbs path: `ibv_create_qp`, `ibv_modify_qp` up to RTS, and a first
   registered memory region;
+- the data path against a store appliance: posting the SQE, reaping the answers,
+  the cid matching in a real completion queue and the resulting throughput;
 - MTU negotiation against a real switch, and PFC/ECN behaviour;
 - device memory registration (`ibv_reg_mr` with peermem/dmabuf);
 - reconnect after a link failure. The client rebuilds a dropped channel, but
   this provider does not retry on its own.
+
+Known limitations:
+
+- the data path reports failures through the per batch status and through a
+  failed queue pair; the `io_submitted_total` / `io_completed_total` /
+  `io_failed_total` / `io_inflight` / `io_latency_us` / `rq_free_slots` metrics of
+  the CPU IO design are not registered with the metrics layer yet, and the
+  provider itself emits no log lines (the client logs the task failure);
+- the answer is copied into the flag buffer at most as large as the response
+  size of its opcode, so the provider assumes the store sends a completion
+  record of that shape (the same assumption the writeback path makes).
 
 ## Troubleshooting
 
@@ -283,3 +416,13 @@ Not verified yet (needs two nodes with RoCE NICs):
 - `checksum mismatch` - the peer does not speak this protocol version, or a
   middlebox rewrote the payload.
 - `ibv_modify_qp(RTR) failed` - GID or MTU mismatch between the two hosts.
+- `Send` fails with `UNSUPPORTED` and mentions `asu_roce_qp_backend` - the
+  provider was built without `BUILD_KV_CLIENT_PROVIDER_ROCE` or the connection
+  runs the `simulated` backend; the data path needs a real completion queue.
+- `RESOURCE_BUSY` from `Send` - the queue pair has more requests queued than the
+  engine accepts, or no receive buffer of the post is free; raise
+  `asu_roce_rq_depth` / `asu_roce_cq_depth` or lower the concurrency.
+- The task times out although the store answers - the answer's cid does not match
+  the request, or the store wrote the completion through the response buffer
+  (rflag) instead of sending it. Check that the store appliance speaks the
+  send/response mode.

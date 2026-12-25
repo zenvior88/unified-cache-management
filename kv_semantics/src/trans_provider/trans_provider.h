@@ -1,3 +1,26 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
 #pragma once
 
 #include <cstdint>
@@ -48,10 +71,18 @@ public:
         void* sendBuffer;
         void* flagBuffer;
         uint64_t len;
+        uint16_t expectedCid{0};
     };
 
     virtual std::vector<Status> Send(const std::vector<SendIoBatch>& ioBatches,
                                      uint32_t kernelCount, uint32_t quietCount) = 0;
+
+    // Reaps the completions the transport produced since the last call and
+    // publishes them where the caller polls for them.  The transport calls it
+    // from its completion loop, so a provider that owns a completion queue posts
+    // its IO in Send() and only drains the queue here: Send() never waits for a
+    // completion and never polls a queue itself.
+    virtual void PollCompletion() {}
 
     enum class MemType { MEM_DEVICE, MEM_HOST };
 

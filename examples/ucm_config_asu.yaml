@@ -68,16 +68,19 @@ use_layerwise: false
 persist_token_threshold: 0
 
 # ---------------------------------------------------------------------------
-# CPU-over-RoCE transport provider (asu_trans_provider_backend: "cpu").
+# CPU-over-RoCE transport provider (asu_trans_provider_backend: "cpu", or
+# "cpu_roce" for the same provider under the CPU IO name).
 # The keys below are the ones the provider reads; see
 # kv_semantics/docs/guide/roce-provider.md for the full table and defaults.
 #
-#      asu_trans_provider_backend: "cpu"
-#      # Required: there is no automatic GID selection.
-#      asu_roce_gid_index: 0
-#      # Optional tuning.
+#      asu_trans_provider_backend: "cpu"   # "cpu_roce" is accepted as an alias
+#      # Optional: leave the adapter, the port and the GID index out and the
+#      # provider picks the GID that carries the local address of the route to
+#      # the store, then opens the adapter that owns it.
 #      asu_roce_hca_name: "mlx5_0"
 #      asu_roce_hca_port: 1
+#      asu_roce_gid_index: 3
+#      # Optional tuning.
 #      asu_roce_sl: 3
 #      asu_roce_traffic_class: 104
 #      asu_roce_qp_timeout: 17

@@ -26,7 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "kv_types.h"
+#include "roce_select.h"
 #include "roce_wire.h"
 
 // The verbs types are only used through pointers here, so this header stays
@@ -47,6 +49,19 @@ enum MemoryAccess : int {
     kMemoryAccessLocalWrite = 1,
     kMemoryAccessRemoteWrite = 2,
     kMemoryAccessRemoteRead = 4,
+};
+
+// One entry the completion queue reports.  The type is kept out of the verbs
+// headers so that the provider and its tests stay free of rdma-core.
+enum class CompletionType : std::uint8_t { Send, Receive };
+enum class CompletionResult : std::uint8_t { Success, Failed };
+
+struct Completion {
+    std::uint64_t wrId{0};
+    CompletionType type{CompletionType::Send};
+    CompletionResult result{CompletionResult::Success};
+    // Bytes the peer wrote for a receive completion; zero for a send.
+    std::uint32_t byteLength{0};
 };
 
 // Settings that come from the ASU configuration (asu_roce_*) and describe how
@@ -103,6 +118,9 @@ public:
     std::uint8_t MaxQpRdAtom() const noexcept;
 
     std::uint32_t GidIndex() const noexcept;
+
+    // Port the GIDs were read from; 1 until Open succeeds.
+    std::uint32_t Port() const noexcept;
     const std::uint8_t* Gid() const noexcept;
     // Registers a memory region for the queue pairs of this device.  The
     // returned region is opaque to callers and rkey is what a peer needs to
@@ -111,6 +129,10 @@ public:
                           std::uint32_t& rkey, std::string& error);
     Status UnregisterMemory(void* region, std::string& error) const;
 
+    // Local key of a region this device registered.  Zero when the region is not
+    // an access record of this device (the simulated backend has none).
+    std::uint32_t Lkey(void* region) const noexcept;
+
 private:
     ibv_context* context_{nullptr};
     ibv_pd* pd_{nullptr};
@@ -118,6 +140,7 @@ private:
     std::uint8_t mtuCode_{5};
     std::uint8_t maxQpRdAtom_{1};
     std::uint32_t gidIndex_{0};
+    std::uint32_t port_{1};
     std::uint8_t gid_[16]{};
     std::string name_;
 };
@@ -143,6 +166,21 @@ public:
     Status Connect(VerbDevice& device, const VerbQpConfig& config, const QpInfo& peer,
                    std::uint32_t peerQpn, std::uint32_t linkPsn, std::string& error);
 
+    // Posts one two-sided send of `length` bytes from `buffer`; `lkey` is the
+    // local key of the registration that covers it.  wrId travels back in the
+    // completion, which is how the caller tells two sends apart.
+    Status PostSend(std::uint64_t wrId, const void* buffer, std::size_t length, std::uint32_t lkey,
+                    std::string& error);
+
+    // Posts one receive buffer.  A two-sided send from the peer fills it and
+    // reports `wrId` in the completion.
+    Status PostReceive(std::uint64_t wrId, void* buffer, std::size_t length, std::uint32_t lkey,
+                       std::string& error);
+
+    // Reaps up to `maxCompletions` entries already reported by the device.
+    // Returns how many entries were written; zero means there is nothing done.
+    std::size_t Poll(Completion* completions, std::size_t maxCompletions) noexcept;
+
     void Reset() noexcept;
 
     std::uint32_t Qpn() const noexcept;
@@ -151,6 +189,16 @@ private:
     ibv_cq* cq_{nullptr};
     ibv_qp* qp_{nullptr};
 };
+
+// Lists the (adapter, port, GID) triples the host could reach a store through,
+// so that neither the adapter nor the GID table index has to be configured by
+// hand.  Only active ports and RoCEv2 GIDs carrying an IPv4 address are listed;
+// the caller picks one out of the candidates with SelectPeerCandidate.
+//
+//   deviceFilter  empty means every adapter
+//   portFilter    0 means every port
+Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t portFilter,
+                               std::vector<PeerCandidate>& candidates, std::string& error);
 
 // Next pseudo random PSN in the range used by the handshake.
 std::uint32_t NextPsn() noexcept;

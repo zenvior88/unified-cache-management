@@ -129,20 +129,22 @@ TEST(CpuKvOverRoceCreateConnectionTest, AdoptsTheQueuePairCountOfTheStore)
     EXPECT_EQ(0U, server.ConnectionCount());
 }
 
-TEST(CpuKvOverRoceCreateConnectionTest, RejectsAMissingGidIndex)
+TEST(CpuKvOverRoceCreateConnectionTest, WorksWithoutAGidIndexOnTheSimulatedBackend)
 {
+    // The adapter and the GID are resolved from the store address on the verbs
+    // path; the simulated backend never opens an adapter, so it must not need
+    // them.  Port 1 refuses immediately, which keeps the case free of any
+    // listener and of the timing a real handshake would bring.
     TransportConfig config = MakeClientConfig();
     config.attrs.erase("roce_gid_index");
     roce::CpuKvOverRoceTransProvider provider(config);
 
     ConnectionHandles handles;
-    const Status status =
-        provider.CreateConnection("127.0.0.1", "127.0.0.1", 19001, 1, 500, handles);
-    EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
-    EXPECT_NE(std::string::npos, status.message.find("roce_gid_index is required"));
+    const Status status = provider.CreateConnection("127.0.0.1", "127.0.0.1", 1, 1, 300, handles);
+    EXPECT_EQ(StatusCode::CONNECTION_ERROR, status.code) << status.message;
+    EXPECT_EQ(std::string::npos, status.message.find("roce_gid_index"));
     EXPECT_TRUE(handles.empty());
 }
-
 TEST(CpuKvOverRoceCreateConnectionTest, RejectsInvalidArguments)
 {
     roce::CpuKvOverRoceTransProvider provider(MakeClientConfig());
@@ -486,6 +488,25 @@ TEST(CpuKvOverRoceCreateConnectionTest, RejectsACapabilityRequestFromAnotherMajo
     ASSERT_FALSE(serverStatus.ok());
     EXPECT_NE(std::string::npos, serverStatus.message.find("capability version"))
         << serverStatus.message;
+}
+
+// The CPU IO documentation names the knobs with the short aliases; they have to
+// configure the same queue pair settings as the canonical asu_roce_* keys.
+TEST(CpuKvOverRoceCreateConnectionTest, AcceptsTheShortConfigAliases)
+{
+    TransportConfig config = MakeClientConfig();
+    config.attrs.erase("roce_gid_index");
+    config.attrs["gid_index"] = "0";
+    config.attrs["roce_port"] = "1";
+    config.attrs["ioq_depth"] = "16";
+    config.attrs["max_inflight_kv_per_qp"] = "8";
+
+    roce::CpuKvOverRoceTransProvider provider(config);
+    ConnectionHandles handles;
+    // Nothing listens on port 1: the failure has to be the connect attempt, not a
+    // rejected configuration, which proves the aliases were understood.
+    const Status status = provider.CreateConnection("127.0.0.1", "127.0.0.1", 1, 1, 200, handles);
+    EXPECT_NE(std::string::npos, status.message.find("out-of-band TCP connect")) << status.message;
 }
 
 TEST(RoceTcpChannelTest, ReportsThatAPortIsAlreadyInUse)

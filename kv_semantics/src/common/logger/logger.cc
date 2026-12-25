@@ -33,25 +33,20 @@ void Log(Level lv, std::string file, std::string func, int line, std::string msg
     Logger::GetInstance().Log(std::move(lv), std::move(loc), std::move(msg));
 }
 
-void LogFileOnly(Level lv, std::string file, std::string func, int line, std::string msg)
-{
-    SourceLocation loc{InternSourceString(std::move(file)), InternSourceString(std::move(func)),
-                       line};
-    Logger::GetInstance().LogFileOnly(std::move(lv), std::move(loc), std::move(msg));
-}
-
 void LogRateLimit(Level lv, std::string file, std::string func, int line, std::string msg)
 {
     SourceLocation loc{InternSourceString(std::move(file)), InternSourceString(std::move(func)),
                        line};
+    if (!isEnabledFor(lv)) { return; }
     if (Logger::GetInstance().FilterCallSite(loc.file, line)) {
         Logger::GetInstance().Log(std::move(lv), std::move(loc), std::move(msg));
     }
 }
 
-void Setup(const std::string& path, int max_files, int max_size)
+Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                   const std::string& clientId)
 {
-    Logger::GetInstance().Setup(path, max_files, max_size);
+    return Logger::ApplyConfig(attrs, clientId);
 }
 
 void Flush() { Logger::GetInstance().Flush(); }

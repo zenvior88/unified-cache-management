@@ -81,9 +81,9 @@ std::size_t GetFlagBufferSize(KvOpcode opcode, std::size_t batchNum)
     }
 }
 
-Status AllocateSubBatchFlagBuffer(KvOpcode opcode, std::size_t batchNum,
-                                  BufferManager& flagBufferManager,
-                                  TransportSubBatchContext& subBatchContext)
+Status AllocateSubBatchFlagBufferImpl(KvOpcode opcode, std::size_t batchNum,
+                                      BufferManager& flagBufferManager,
+                                      TransportSubBatchContext& subBatchContext)
 {
     const auto flagBufferSize = GetFlagBufferSize(opcode, batchNum);
     auto status = flagBufferManager.Allocate(flagBufferSize, subBatchContext.flagBuffer);
@@ -129,7 +129,8 @@ Status PrepareSubBatchRequest(AsuOpType opType, KvOpcode opcode, std::uint16_t c
 {
     subBatchContext.opType = opType;
     subBatchContext.cid = cid;
-    auto status = AllocateSubBatchFlagBuffer(opcode, batchNum, flagBufferManager, subBatchContext);
+    auto status =
+        AllocateSubBatchFlagBufferImpl(opcode, batchNum, flagBufferManager, subBatchContext);
     if (!status.ok()) {
         SetSubBatchBuildFailed(subBatchContext, status);
         return status;
@@ -137,7 +138,7 @@ Status PrepareSubBatchRequest(AsuOpType opType, KvOpcode opcode, std::uint16_t c
     return Status::OK();
 }
 
-Status PackSubBatchRequest(ProtocolManager& protocolManager, BufferManager& sendBufferManager,
+Status PackSubBatchRequest(IProtocolManager& protocolManager, BufferManager& sendBufferManager,
                            KvOpcode opcode, const SqeRequest& request,
                            TransportSubBatchContext& subBatchContext)
 {
@@ -177,10 +178,14 @@ KvBatchStoreRequest BuildBatchStoreRequest(
     request.kv_ns_id = namespaceId;
     request.dtype = GetTransportConfigAttr<std::uint8_t>(attrs, "dtype");
     request.dspec = GetTransportConfigAttr<std::uint8_t>(attrs, "dspec");
-    request.response_buffer_addr = flagBuffer.device_addr;
-    request.response_mr_key = flagBuffer.tokenId;
+    // The send/response data path asks the store to answer with a send, so the
+    // SQE carries neither the flag buffer nor a writeback request; the provider
+    // publishes the answer into the flag buffer when it reaps the completion.
+    const bool sendResponse = GetTransportConfigAttr<bool>(attrs, "send_response");
+    request.response_buffer_addr = sendResponse ? 0 : flagBuffer.device_addr;
+    request.response_mr_key = sendResponse ? 0 : flagBuffer.tokenId;
     request.lr = GetTransportConfigAttr<bool>(attrs, "lr");
-    request.rflag = true;
+    request.rflag = !sendResponse;
     request.batch_number = static_cast<std::uint16_t>(entries.size);
     request.entries.reserve(entries.size);
     for (std::size_t index = 0; index < entries.size; ++index) {
@@ -197,13 +202,17 @@ KvBatchStoreRequest BuildBatchStoreRequest(
 
 KvStoreRequest BuildStoreRequest(const ResolvedKVBuffer& entry,
                                  const std::unordered_map<std::string, std::string>& attrs,
-                                 std::uint16_t cid, std::uint32_t namespaceId)
+                                 std::uint16_t cid, std::uint32_t namespaceId,
+                                 const ScatterGatherEntry& flagBuffer)
 {
     KvStoreRequest request;
     request.cid = cid;
     request.kv_ns_id = namespaceId;
     request.dtype = GetTransportConfigAttr<std::uint8_t>(attrs, "dtype");
     request.dspec = GetTransportConfigAttr<std::uint8_t>(attrs, "dspec");
+    request.response_buffer_addr = flagBuffer.device_addr;
+    request.response_mr_key = flagBuffer.tokenId;
+    request.rflag = true;
     request.buffer_addr = entry.buffer.region.addr;
     request.buffer_length = static_cast<std::uint32_t>(entry.buffer.region.size);
     request.mr_key = *entry.mrKey;
@@ -216,11 +225,15 @@ KvStoreRequest BuildStoreRequest(const ResolvedKVBuffer& entry,
 
 KvRetrieveRequest BuildRetrieveRequest(const ResolvedKVBuffer& entry,
                                        const std::unordered_map<std::string, std::string>& attrs,
-                                       std::uint16_t cid, std::uint32_t namespaceId)
+                                       std::uint16_t cid, std::uint32_t namespaceId,
+                                       const ScatterGatherEntry& flagBuffer)
 {
     KvRetrieveRequest request;
     request.cid = cid;
     request.kv_ns_id = namespaceId;
+    request.response_buffer_addr = flagBuffer.device_addr;
+    request.response_mr_key = flagBuffer.tokenId;
+    request.rflag = true;
     request.buffer_addr = entry.buffer.region.addr;
     request.buffer_length = static_cast<std::uint32_t>(entry.buffer.region.size);
     request.mr_key = *entry.mrKey;
@@ -239,10 +252,14 @@ KvBatchRetrieveRequest BuildBatchRetrieveRequest(
     KvBatchRetrieveRequest request;
     request.cid = cid;
     request.kv_ns_id = namespaceId;
-    request.response_buffer_addr = flagBuffer.device_addr;
-    request.response_mr_key = flagBuffer.tokenId;
+    // The send/response data path asks the store to answer with a send, so the
+    // SQE carries neither the flag buffer nor a writeback request; the provider
+    // publishes the answer into the flag buffer when it reaps the completion.
+    const bool sendResponse = GetTransportConfigAttr<bool>(attrs, "send_response");
+    request.response_buffer_addr = sendResponse ? 0 : flagBuffer.device_addr;
+    request.response_mr_key = sendResponse ? 0 : flagBuffer.tokenId;
     request.lr = GetTransportConfigAttr<bool>(attrs, "lr");
-    request.rflag = true;
+    request.rflag = !sendResponse;
     request.batch_number = static_cast<std::uint16_t>(entries.size);
     request.entries.reserve(entries.size);
     for (std::size_t index = 0; index < entries.size; ++index) {
@@ -267,15 +284,18 @@ std::vector<BinaryKey> CopyKeys(const BatchView<ResolvedCacheKey>& keys)
     return requestKeys;
 }
 
-KvDeleteRequest BuildDeleteRequest(const BatchView<ResolvedCacheKey>& keys, std::uint16_t cid,
-                                   const ScatterGatherEntry& flagBuffer, std::uint32_t namespaceId)
+KvDeleteRequest BuildDeleteRequest(const BatchView<ResolvedCacheKey>& keys,
+                                   const std::unordered_map<std::string, std::string>& attrs,
+                                   std::uint16_t cid, const ScatterGatherEntry& flagBuffer,
+                                   std::uint32_t namespaceId)
 {
     KvDeleteRequest request;
     request.cid = cid;
     request.kv_ns_id = namespaceId;
-    request.response_buffer_addr = flagBuffer.device_addr;
-    request.response_mr_key = flagBuffer.tokenId;
-    request.rflag = true;
+    const bool sendResponse = GetTransportConfigAttr<bool>(attrs, "send_response");
+    request.response_buffer_addr = sendResponse ? 0 : flagBuffer.device_addr;
+    request.response_mr_key = sendResponse ? 0 : flagBuffer.tokenId;
+    request.rflag = !sendResponse;
     request.keys = CopyKeys(keys);
     request.batch_number = static_cast<std::uint16_t>(request.keys.size());
     return request;
@@ -289,26 +309,29 @@ KvExistRequest BuildExistRequest(const BatchView<ResolvedCacheKey>& keys,
     KvExistRequest request;
     request.cid = cid;
     request.kv_ns_id = namespaceId;
-    request.response_buffer_addr = flagBuffer.device_addr;
-    request.response_mr_key = flagBuffer.tokenId;
-    request.rflag = true;
+    const bool sendResponse = GetTransportConfigAttr<bool>(attrs, "send_response");
+    request.response_buffer_addr = sendResponse ? 0 : flagBuffer.device_addr;
+    request.response_mr_key = sendResponse ? 0 : flagBuffer.tokenId;
+    request.rflag = !sendResponse;
     request.sc = GetTransportConfigAttr<bool>(attrs, "sc", true);
     request.keys = CopyKeys(keys);
     request.batch_number = static_cast<std::uint16_t>(request.keys.size());
     return request;
 }
 
-KvKeepAliveRequest BuildKeepAliveRequest(std::uint16_t cid, const ScatterGatherEntry& flagBuffer)
+KvKeepAliveRequest BuildKeepAliveRequest(std::uint16_t cid, const ScatterGatherEntry& flagBuffer,
+                                         const std::unordered_map<std::string, std::string>& attrs)
 {
     KvKeepAliveRequest request;
     request.cid = cid;
-    request.response_buffer_addr = flagBuffer.device_addr;
-    request.response_mr_key = flagBuffer.tokenId;
-    request.rflag = true;
+    const bool sendResponse = GetTransportConfigAttr<bool>(attrs, "send_response");
+    request.response_buffer_addr = sendResponse ? 0 : flagBuffer.device_addr;
+    request.response_mr_key = sendResponse ? 0 : flagBuffer.tokenId;
+    request.rflag = !sendResponse;
     return request;
 }
 
-std::unique_ptr<SqeRequest> BuildSqeRequest(
+std::shared_ptr<SqeRequest> BuildSqeRequest(
     KvOpcode opcode, const SubBatchRequestSource& source,
     const std::unordered_map<std::string, std::string>& attrs, std::uint16_t cid,
     const ScatterGatherEntry& flagBuffer, TransportSubBatchContext& subBatchContext,
@@ -318,11 +341,11 @@ std::unique_ptr<SqeRequest> BuildSqeRequest(
         case KvOpcode::Store:
             if (source.entries == nullptr || source.entries->size != 1) { return nullptr; }
             return std::make_unique<KvStoreRequest>(
-                BuildStoreRequest(source.entries->data[0], attrs, cid, namespaceId));
+                BuildStoreRequest(source.entries->data[0], attrs, cid, namespaceId, flagBuffer));
         case KvOpcode::Retrieve:
             if (source.entries == nullptr || source.entries->size != 1) { return nullptr; }
             return std::make_unique<KvRetrieveRequest>(
-                BuildRetrieveRequest(source.entries->data[0], attrs, cid, namespaceId));
+                BuildRetrieveRequest(source.entries->data[0], attrs, cid, namespaceId, flagBuffer));
         case KvOpcode::BatchRetrieve:
             if (source.entries == nullptr) { return nullptr; }
             return std::make_unique<KvBatchRetrieveRequest>(
@@ -334,7 +357,7 @@ std::unique_ptr<SqeRequest> BuildSqeRequest(
         case KvOpcode::Delete:
             if (source.keys == nullptr) { return nullptr; }
             return std::make_unique<KvDeleteRequest>(
-                BuildDeleteRequest(*source.keys, cid, flagBuffer, namespaceId));
+                BuildDeleteRequest(*source.keys, attrs, cid, flagBuffer, namespaceId));
         case KvOpcode::Exist: {
             if (source.keys == nullptr) { return nullptr; }
             auto request = BuildExistRequest(*source.keys, attrs, cid, flagBuffer, namespaceId);
@@ -342,7 +365,8 @@ std::unique_ptr<SqeRequest> BuildSqeRequest(
             return std::make_unique<KvExistRequest>(std::move(request));
         }
         case KvOpcode::KeepAlive:
-            return std::make_unique<KvKeepAliveRequest>(BuildKeepAliveRequest(cid, flagBuffer));
+            return std::make_unique<KvKeepAliveRequest>(
+                BuildKeepAliveRequest(cid, flagBuffer, attrs));
         default:
             KV_ERROR("Build SQE request failed: unsupported opcode={} cid={}",
                      static_cast<int>(opcode), cid);
@@ -351,6 +375,13 @@ std::unique_ptr<SqeRequest> BuildSqeRequest(
 }
 
 }  // namespace
+
+Status AllocateSubBatchFlagBuffer(KvOpcode opcode, std::size_t batchNum,
+                                  BufferManager& flagBufferManager,
+                                  TransportSubBatchContext& subBatchContext)
+{
+    return AllocateSubBatchFlagBufferImpl(opcode, batchNum, flagBufferManager, subBatchContext);
+}
 
 Status TransportTaskExecutor::BuildEntrySubBatchRequest(
     AsuOpType opType, const IoScheduler::ScheduledIoBatch& subBatch,
@@ -374,7 +405,8 @@ Status TransportTaskExecutor::BuildEntrySubBatchRequest(
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(*protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 
@@ -393,7 +425,8 @@ Status TransportTaskExecutor::SubmitKeySubBatchRequest(
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(*protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 
@@ -411,7 +444,8 @@ Status TransportTaskExecutor::SubmitKeepAliveRequest(TransportSubBatchContext& s
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(*protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 
