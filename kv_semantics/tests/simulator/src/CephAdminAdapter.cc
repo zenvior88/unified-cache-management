@@ -63,12 +63,10 @@ std::string CephAdminAdapter::Execute(std::string_view action,
 }
 
 std::string CephAdminAdapter::GetClientKey() const { return Execute("client"); }
-std::string CephAdminAdapter::CreateOsd(int id, std::string_view uuid) const
-{
-    return Execute("identity", {std::to_string(id), std::string(uuid)});
-}
 
 void CephAdminAdapter::MarkIn(int id) const { Execute("in", {std::to_string(id)}); }
+
+void CephAdminAdapter::MarkOut(int id) const { Execute("out", {std::to_string(id)}); }
 
 std::vector<std::string> CephAdminAdapter::GetPoolNames() const
 {

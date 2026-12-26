@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "detail/RecordTable.h"
 
 namespace ucm::kv::simulator {
 class KVCluster;
@@ -34,6 +35,9 @@ namespace detail {
 class Process;
 }
 
+// One node of the simulated controller side. It owns the record row of its
+// node, decides whether a command may reach the agent, and passes the identity
+// and the intent to the agent. The agent keeps nothing.
 class KVNode {
 public:
     ~KVNode();
@@ -41,32 +45,41 @@ public:
     void Stop();
     void AddToCluster();
     void RemoveFromCluster();
+    void Retire();
+    void Purge();
+    // Keeps the OSD out unless the record says the node is in the cluster.
+    void Reconcile();
     void Restart();
     void Suspend();
     void Resume();
     void Kill();
     void StartHeartbeat();
     void StopHeartbeat();
+    // Marks the OSD in from the outside, the way a monitor policy would.
     void MarkIn();
     void MarkOut();
     bool IsRunning() const;
     int Pid() const;
     int Id() const { return id; }
+    int OsdId() const { return osd_id; }
+    detail::RecordState State() const;
     const std::string& Ip() const { return ip; }
 
 private:
     friend class KVCluster;
     friend class KVGroup;
-    void StartWorker(bool markIn);
+    void StartWorker();
+    void RefreshIdentity(detail::Process& process);
+    void Command(std::string_view op);
     std::string pool;
     std::vector<std::string> namespaces;
 
     KVNode(KVCluster& owner, int id, std::string address);
     detail::Process& Worker();
-    void Command(std::string_view op);
     KVCluster& cluster;
     int id;
-    std::string ip, uid, key;
+    std::string ip;
+    int osd_id = -1;
     std::unique_ptr<detail::Process> worker;
 };
 

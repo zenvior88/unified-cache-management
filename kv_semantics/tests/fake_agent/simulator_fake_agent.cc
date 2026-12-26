@@ -23,8 +23,13 @@
  * */
 
 // Test-only ABI fixture. Never linked into the simulator or the production library.
+// It stands in for the monitor as well: it allocates the OSD id when the caller
+// asks for one, and it enforces that a DPU only touches its own OSD.
+#include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -38,19 +43,41 @@ static std::filesystem::path state(const std::string& name)
 {
     return std::filesystem::current_path().parent_path() / name;
 }
+
 struct kv_agent_handle {
     bool active = false;
+    kv_agent_identity identity{};
 };
 struct kv_client_agent_handle {};
+
 uint32_t kv_agent_get_abi_version() { return KV_OSD_AGENT_ABI_VERSION; }
 kv_agent_handle* kv_agent_create() { return new kv_agent_handle; }
 void kv_agent_destroy(kv_agent_handle* h) { delete h; }
-int32_t kv_agent_init(kv_agent_handle*, const kv_osd_agent_config* c, uint32_t v, size_t n,
-                      const char*)
-{
-    std::ofstream(state("agents"), std::ios::app) << c->osd_id << " " << getpid() << "\n";
 
-    return n == sizeof(*c) && v == 1 && std::string(c->osd_keyring) == "dummy" ? 0 : -1;
+int32_t kv_agent_init(kv_agent_handle* h, const kv_osd_agent_config* c, uint32_t v, size_t n,
+                      kv_agent_identity* identity)
+{
+    if (identity == nullptr || n != sizeof(*c) || v != KV_OSD_AGENT_ABI_VERSION ||
+        c->osd_uuid == nullptr || c->register_key == nullptr ||
+        std::string(c->register_key) != "dummy") {
+        return -1;
+    }
+    if (c->osd_id >= 0) {
+        // The caller owns an identity already; reuse it as it is.
+        if (c->osd_keyring == nullptr) { return -1; }
+        h->identity.osd_id = c->osd_id;
+        std::snprintf(h->identity.osd_uuid, sizeof(h->identity.osd_uuid), "%s", c->osd_uuid);
+        std::snprintf(h->identity.osd_keyring, sizeof(h->identity.osd_keyring), "%s",
+                      c->osd_keyring);
+    } else {
+        // Stand in for "osd new": the monitor allocates the id.
+        h->identity.osd_id = static_cast<int32_t>(c->dpu_id);
+        std::snprintf(h->identity.osd_uuid, sizeof(h->identity.osd_uuid), "%s", c->osd_uuid);
+        std::snprintf(h->identity.osd_keyring, sizeof(h->identity.osd_keyring), "AQfixture==");
+    }
+    *identity = h->identity;
+    std::ofstream(state("agents"), std::ios::app) << c->dpu_id << " " << getpid() << "\n";
+    return 0;
 }
 
 int32_t kv_agent_start_heartbeat(kv_agent_handle* h)
@@ -64,6 +91,43 @@ int32_t kv_agent_stop_heartbeat(kv_agent_handle* h)
     if (!h->active) return -2;
     h->active = false;
     return 0;
+}
+
+int32_t kv_agent_osd_in_async(kv_agent_handle*, kv_agent_async_cb cb, void* ctx)
+{
+    std::ofstream(state("commands"), std::ios::app) << "osd_in\n";
+    cb(0, ctx);
+    return 0;
+}
+
+int32_t kv_agent_osd_out_async(kv_agent_handle*, kv_agent_async_cb cb, void* ctx)
+{
+    std::ofstream(state("commands"), std::ios::app) << "osd_out\n";
+    cb(0, ctx);
+    return 0;
+}
+
+int32_t kv_agent_retire_async(kv_agent_handle* h, kv_agent_async_cb cb, void* ctx)
+{
+    std::ofstream(state("commands"), std::ios::app) << "retire\n";
+    h->active = false;
+    cb(0, ctx);
+    return 0;
+}
+
+int32_t kv_agent_purge_osd_async(kv_agent_handle* h, kv_agent_async_cb cb, void* ctx)
+{
+    std::ofstream(state("commands"), std::ios::app) << "purge " << h->identity.osd_id << "\n";
+    cb(h->identity.osd_id >= 0 ? 0 : -22, ctx);
+    return 0;
+}
+
+// Only the OSD this DPU runs may appear in a CRUSH request.
+static bool owns(kv_agent_handle* h, const int32_t* ids, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i)
+        if (ids[i] != h->identity.osd_id) return false;
+    return true;
 }
 
 uint32_t kv_client_agent_get_abi_version() { return KV_CLIENT_AGENT_ABI_VERSION; }
@@ -85,12 +149,11 @@ int32_t kv_client_agent_start(kv_client_agent_handle*)
 int32_t kv_client_agent_stop(kv_client_agent_handle*) { return 0; }
 void kv_client_agent_free_node_views(kv_client_agent_handle*, kv_client_agent_node_view*, size_t) {}
 
-int32_t kv_agent_create_crush_root_async(kv_agent_handle*, char* pool, uint32_t len, int32_t* ids,
+int32_t kv_agent_create_crush_root_async(kv_agent_handle* h, char* pool, uint32_t len, int32_t* ids,
                                          uint32_t count, kv_agent_async_cb cb, void* ctx)
 {
     std::ofstream(state("commands"), std::ios::app) << "create_crush_root\n";
-    cb(std::string_view(pool, len) == "alpha" && count == 2 && ids[0] == 0 && ids[1] == 2 ? 0 : -22,
-       ctx);
+    cb(std::string_view(pool, len) == "alpha" && owns(h, ids, count) ? 0 : -22, ctx);
     return 0;
 }
 
@@ -103,12 +166,11 @@ int32_t kv_agent_create_ceph_pool_async(kv_agent_handle*, char* pool, uint32_t l
     return 0;
 }
 
-int32_t kv_agent_delete_crush_root_async(kv_agent_handle*, char* pool, uint32_t len, int32_t* ids,
+int32_t kv_agent_delete_crush_root_async(kv_agent_handle* h, char* pool, uint32_t len, int32_t* ids,
                                          uint32_t count, kv_agent_async_cb cb, void* ctx)
 {
     std::ofstream(state("commands"), std::ios::app) << "delete_crush_root\n";
-    cb(std::string_view(pool, len) == "alpha" && count == 2 && ids[0] == 0 && ids[1] == 2 ? 0 : -22,
-       ctx);
+    cb(std::string_view(pool, len) == "alpha" && owns(h, ids, count) ? 0 : -22, ctx);
     return 0;
 }
 
@@ -118,5 +180,20 @@ int32_t kv_agent_delete_ceph_pool_async(kv_agent_handle*, char* pool, uint32_t l
     std::ofstream(state("commands"), std::ios::app) << "delete_ceph_pool\n";
     cb(std::string_view(pool, len) == "alpha" && std::string_view(ns, count) == "images" ? 0 : -22,
        ctx);
+    return 0;
+}
+
+int32_t kv_agent_osd_crush_rm_async(kv_agent_handle*, kv_agent_async_cb cb, void* ctx)
+{
+    std::ofstream(state("commands"), std::ios::app) << "osd_crush_rm\n";
+    cb(0, ctx);
+    return 0;
+}
+
+int32_t kv_agent_is_crush_root_empty_async(kv_agent_handle*, char*, uint32_t, bool* isEmpty,
+                                           kv_agent_async_cb cb, void* ctx)
+{
+    *isEmpty = true;
+    cb(0, ctx);
     return 0;
 }

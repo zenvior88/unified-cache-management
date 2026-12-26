@@ -146,11 +146,23 @@ protected:
                       });
     }
 
+    // The monitor allocates the OSD id, so tests speak in node ids and this
+    // helper translates them.
+    int OsdOf(int node_id) const { return cluster->GetNode(node_id).OsdId(); }
+
+    std::set<int> OsdIds(const std::set<int>& node_ids) const
+    {
+        std::set<int> osds;
+        for (int node_id : node_ids) osds.insert(OsdOf(node_id));
+        return osds;
+    }
+
     bool MatchesView(const detail::Json& view, const ExpectedView& expected) const
     {
         if (view.size() != expected.members.size()) return false;
         for (int node_id : expected.members) {
-            const auto key = std::to_string(node_id);
+            if (!cluster->HasNode(node_id)) return false;
+            const auto key = std::to_string(OsdOf(node_id));
             if (!view.contains(key)) return false;
 
             const auto& member = view.at(key);
@@ -186,8 +198,10 @@ protected:
         return cluster->GetNode(0);
     }
 
-    void ExpectMonInOsds(const std::set<int>& osds)
+    // Takes node ids: the monitor decides which OSD id each node owns.
+    void ExpectMonInOsds(const std::set<int>& node_ids)
     {
+        const auto osds = OsdIds(node_ids);
         detail::WaitFor(config.poll_interval, config.convergence_timeout,
                         "MON IN " + detail::Json(osds).dump(), [&] {
                             std::set<int> actual;

@@ -38,25 +38,29 @@ namespace agent {
 
 using KVAgentAsyncCallback = std::function<void(int32_t result, void* user_data)>;
 
+// The agent owns no state. The caller passes the identity it wants the agent to
+// run, or asks the monitor to allocate one by leaving osd_id negative, and it
+// receives the resulting identity back from init. Nothing is stored and the
+// agent never calls back into the caller.
 struct KVAgentConfig {
     uint32_t dpu_id = 0;
-    int32_t osd_id = -1;
     std::string mon_host;
-    std::string osd_key;
+    int32_t osd_id = -1;
     std::string osd_uuid;
+    std::string osd_key;
+    std::string register_name;
+    std::string register_key;
     uint32_t osd_mon_heartbeat_interval = 0;
     uint32_t boot_beacon_delay = 0;
     std::string addrs;
 };
 
-// agent 持续断连超阈值触发终极停止+清理后调用，由盘框侧(KVService)注入
-using KVAgentTimeoutDownCb = void (*)(void);
-
 class KVAgentImpl {
 public:
     virtual ~KVAgentImpl() = default;
-    virtual int init(const KVAgentConfig& config, AgentLogger* logger) = 0;
-    virtual void set_timeout_down_callback(KVAgentTimeoutDownCb callback) = 0;
+    // Reports the identity the agent runs through the out parameters.
+    virtual int init(const KVAgentConfig& config, AgentLogger* logger, int32_t* osd_id,
+                     std::string* osd_uuid, std::string* osd_key) = 0;
     virtual bool is_initialized() const = 0;
     virtual bool kv_agent_is_online() = 0;
     virtual int start_heartbeat() = 0;
@@ -65,6 +69,13 @@ public:
     // 保留通信层与句柄, 可再次 start_heartbeat() 恢复: MON 连接监控/IP 切换
     // 自动恢复能力保留. 停止期间 kv_agent_is_online() 返回 false.
     virtual int stop_heartbeat() = 0;
+
+    virtual int32_t kv_agent_osd_in_async(KVAgentAsyncCallback cb, void* user_data) = 0;
+    // Stops the OSD and forbids every automatic restart of this process.
+    virtual int32_t kv_agent_retire_async(KVAgentAsyncCallback cb, void* user_data) = 0;
+    // Asks the monitor to purge the OSD this agent runs.
+    virtual int32_t kv_agent_purge_osd_async(KVAgentAsyncCallback cb, void* user_data) = 0;
+
     virtual int32_t kv_agent_create_crush_root_async(char* kvPoolName, uint32_t nameLen,
                                                      int32_t* osdIdList, uint32_t listSize,
                                                      KVAgentAsyncCallback cb, void* user_data) = 0;

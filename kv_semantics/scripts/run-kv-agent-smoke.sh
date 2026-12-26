@@ -12,21 +12,20 @@ command -v jq >/dev/null || { echo "Missing jq" >&2; exit 1; }
     exit 1
 }
 
-osd_id=2
+dpu_id=1
 endpoint=127.20.1.12:6800
 start_monitor
-echo "Registering osd.$osd_id"
-uuid=$(cat /proc/sys/kernel/random/uuid)
-key=$(monitor identity "$osd_id" "$uuid")
-monitor out "$osd_id"
-echo "Starting OSD Agent"
+client_key=$(monitor client)
+# The controller side owns the UUID; the monitor allocates the OSD id.
+osd_uuid=$(cat /proc/sys/kernel/random/uuid)
+echo "Starting OSD Agent; the monitor allocates its OSD id"
 timeout -k 5 60 "$build/bin/kv-osd-agent-smoke" \
     --library "$build/lib/libkv_agent.so" --mon-host "$KV_MON_HOST" \
-    --osd-id "$osd_id" --osd-key "$key" --osd-uuid "$uuid" \
+    --dpu-id "$dpu_id" --osd-uuid "$osd_uuid" \
+    --register-name client.admin --register-key "$client_key" \
     --addrs "$endpoint" --heartbeat-interval 2 --runtime 35 --restart-count 1 \
     --log-dir "${root:?}" >"${root:?}/smoke.out" 2>&1 &
 smoke_pid=$!
-unset key
 
 pull_map() {
     timeout -k 1 8 "$build/bin/kv-osdmap-pull-smoke" \
@@ -35,21 +34,24 @@ pull_map() {
         --log-dir "${root:?}" 2>"$root/pull.err"
 }
 
+# The agent registers itself, so discover the OSD id the monitor assigned.
+osd_id=
 seen=0
 while kill -0 "$smoke_pid" 2>/dev/null; do
-    if monitor dump 2>/dev/null | jq -e --argjson id "$osd_id" --arg endpoint "$endpoint" '
-        any(.osds[]? | select(.osd == $id and .up == 1);
+    if osd_id=$(monitor dump 2>/dev/null | jq -r --arg endpoint "$endpoint" '
+        first(.osds[]? | select(.up == 1 and
             any((.public_addr, .public_addrs.addrvec[]?.addr) | strings;
-                sub("^v[12]:"; "") | split("/")[0] == $endpoint))
-    ' >/dev/null; then
+                sub("^v[12]:"; "") | split("/")[0] == $endpoint)) | .osd) // empty
+    '); [[ -n $osd_id ]]; then
         seen=1
         break
     fi
     sleep 1
 done
+verified=0
 if (( seen )); then
-    client_key=$(monitor client)
-    # The MON can report UP before the Agent has consumed the same map.
+    # The map keeps moving while the agent boots, so take a full map and the
+    # matching "nothing new" answer together and retry if the epoch moved.
     for attempt in 1 2 3; do
         echo "Pulling OSDMap from $endpoint (attempt $attempt)"
         if pull_map 0 full >"$root/view" &&
@@ -59,27 +61,21 @@ if (( seen )); then
                 }
                 END { exit !found }
             ' "$root/view"; then
-            break
-        fi
-        if (( attempt == 3 )); then
-            echo "No full OSDMap with the expected UP endpoint" >&2
-            exit 1
+            epoch=$(awk '/^result: full OSD map epoch / {print $NF}' "$root/view")
+            if [[ $epoch =~ ^[1-9][0-9]*$ ]] && pull_map "$epoch" empty >"$root/empty" &&
+                grep -Fxq "result: already up to date at epoch $epoch" "$root/empty"; then
+                verified=1
+                echo "Verified full and unchanged OSDMap at epoch $epoch"
+                break
+            fi
         fi
         sleep 1
     done
-    epoch=$(awk '/^result: full OSD map epoch / {print $NF}' "$root/view")
-    [[ $epoch =~ ^[1-9][0-9]*$ ]] || { echo "Invalid OSDMap epoch" >&2; exit 1; }
-    if ! pull_map "$epoch" empty >"$root/empty" ||
-        ! grep -Fxq "result: already up to date at epoch $epoch" "$root/empty"; then
-        echo "Expected an unchanged OSDMap at epoch $epoch" >&2
-        exit 1
-    fi
-    echo "Verified full and unchanged OSDMap at epoch $epoch"
-    unset client_key
+    (( verified )) || { echo "No stable full OSDMap with the expected UP endpoint" >&2; exit 1; }
 fi
 
 rc=0
 wait "$smoke_pid" || rc=$?
 smoke_pid=
-echo "osd.$osd_id endpoint=$endpoint smoke_rc=$rc seen_up=$seen"
-(( rc == 0 && seen == 1 ))
+echo "dpu $dpu_id osd.${osd_id:-unknown} endpoint=$endpoint smoke_rc=$rc seen_up=$seen"
+(( rc == 0 && seen == 1 && verified ))

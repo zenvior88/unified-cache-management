@@ -106,6 +106,9 @@ public:
 
     KVNode& AddNode();
     KVNode& GetNode(int id) { return *nodes.at(id); }
+    bool HasNode(int id) const { return nodes.count(id) > 0; }
+    // The record table of the simulated controller side.
+    detail::RecordTable& Records();
     void RemoveNode(int id);
     std::vector<int> NodeIds() const;
     size_t Size() const { return nodes.size(); }
@@ -120,12 +123,10 @@ private:
     friend class KVGroup;
     friend class KVNode;
     detail::CephAdminAdapter& Admin();
-    detail::Process& Manager() const;
-    void PoolCommand(std::string_view action, std::string_view pool, const std::vector<int>& ids);
-    void NamespaceCommand(std::string_view action, std::string_view pool, std::string_view ns);
     KVClusterConfig config;
     std::unique_ptr<detail::Directory> directory;
     std::unique_ptr<detail::CephAdminAdapter> admin;
+    std::unique_ptr<detail::RecordTable> records;
     std::map<int, std::unique_ptr<KVNode>> nodes;
     std::vector<std::unique_ptr<KVGroup>> groups;
     int nextNode = 0;

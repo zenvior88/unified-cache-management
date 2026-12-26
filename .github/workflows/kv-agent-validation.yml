@@ -1,6 +1,7 @@
 name: KV Agent Validation
 
-# Runs on pushes to pr/agent-sync and on pull requests that target it.
+# Runs on pushes to pr/agent-sync and to the identity binding experiment branch,
+# and on pull requests that target them.
 # The detect job always starts, so a required check never stays pending; the
 # validation job runs only when an Agent, test or script file changed and the
 # pull request is not a draft.
@@ -19,14 +20,14 @@ on:
         default: '3'
         required: true
   push:
-    branches: [pr/agent-sync]
+    branches: [pr/agent-sync, exp/dpu-osd-identity-binding]
     paths:
       - '.github/workflows/kv-agent-validation.yml'
       - 'kv_semantics/agent/**'
       - 'kv_semantics/scripts/**'
       - 'kv_semantics/tests/**'
   pull_request:
-    branches: [pr/agent-sync]
+    branches: [pr/agent-sync, exp/dpu-osd-identity-binding]
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
@@ -70,6 +71,37 @@ jobs:
             echo "No Agent, test or script change, skipping the suites"
             echo "run=false" >>"$GITHUB_OUTPUT"
           fi
+
+  # Cheap first signal: compile the agent and the simulator in the Ceph image
+  # without running any suite. The identity binding work touches the ABI, so a
+  # build break should surface in minutes instead of after the whole matrix.
+  compile:
+    name: compile agent and simulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pull Ceph development image
+        run: |
+          docker pull "$IMAGE"
+          mkdir -p "$RUNNER_TEMP/kv-build"
+
+      - name: Build Agent and smoke tools
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Build simulator and control-plane tests
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
 
   validation:
     name: unit, smoke, functional, recovery, network and concurrency probes

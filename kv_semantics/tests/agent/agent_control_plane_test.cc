@@ -76,19 +76,21 @@ protected:
             if (!down.count(id)) available.members.insert(id);
         }
 
+        const auto all_osds = OsdIds(all.members);
+        const auto down_osds = OsdIds(down);
         detail::WaitFor(
             config.poll_interval, config.convergence_timeout,
-            "MON DOWN/IN " + detail::Json(down).dump(), [&] {
+            "MON DOWN/IN " + detail::Json(down_osds).dump(), [&] {
                 std::set<int> actual;
                 const auto rows = admin->GetOsdStatus();
-                if (rows.size() != all.members.size()) return false;
+                if (rows.size() != all_osds.size()) return false;
                 for (const auto& row : rows) {
-                    if (!all.members.count(row.id)) return false;
+                    if (!all_osds.count(row.id)) return false;
                     if (!row.in)
                         throw std::runtime_error("Unexpected OUT: osd." + std::to_string(row.id));
                     if (!row.up) actual.insert(row.id);
                 }
-                return actual == down;
+                return actual == down_osds;
             });
         if (observer == Observer::kFresh) clients.clear();
         ExpectView("shared", all);
@@ -103,9 +105,13 @@ TEST_F(AgentControlPlaneTest, IndependentNodes)
     cluster->Start();
     EXPECT_NE(cluster->GetNode(0).Pid(), cluster->GetNode(1).Pid());
 
+    // Registration is not membership: a DPU without a KV pool stays out.
     auto rows = admin->GetOsdStatus();
     ASSERT_EQ(rows.size(), 2u);
-    for (auto& row : rows) EXPECT_TRUE(row.up && row.in);
+    for (auto& row : rows) {
+        EXPECT_TRUE(row.up);
+        EXPECT_FALSE(row.in);
+    }
 }
 
 TEST_F(AgentControlPlaneTest, NamespaceIsolation)
@@ -206,7 +212,8 @@ TEST_F(AgentControlPlaneTest, ClientBeforeNodes)
     StartClient();
     ExpectNamespaces({});
     ExpectView("unknown", {});
-    cluster->AddNode().Start();
+    cluster->AddGroup().CreatePool("data", 1, {"images"});
+    cluster->Start();
     EXPECT_TRUE(clients.front()->running());
     ExpectMonInOsds({0});
 }
@@ -422,6 +429,145 @@ TEST_F(AgentNetworkTest, ConnectionReset)
     // A cached UP map alone cannot prove that reports resumed after the reset.
     std::this_thread::sleep_for(std::chrono::seconds(report_timeout + 10));
     ExpectDown({});
+}
+
+TEST_F(AgentControlPlaneTest, IdentityIsAllocatedAndReused)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    const int first = cluster->GetNode(0).OsdId();
+    const int second = cluster->GetNode(1).OsdId();
+    ASSERT_GE(first, 0);
+    ASSERT_NE(first, second);
+    ExpectView("images", {0, 1});
+
+    // A restart reuses the recorded identity instead of registering again.
+    const auto osds_before = admin->GetOsdStatus().size();
+    cluster->GetNode(0).Restart();
+    EXPECT_EQ(cluster->GetNode(0).OsdId(), first);
+    EXPECT_EQ(cluster->GetNode(0).State(), detail::RecordState::kJoined);
+    EXPECT_EQ(admin->GetOsdStatus().size(), osds_before);
+    ExpectView("images", {0, 1});
+}
+
+TEST_F(AgentControlPlaneTest, ForeignIdentityIsRefused)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    auto& node = cluster->GetNode(1);
+    const int osd = node.OsdId();
+
+    // The record now claims an identity the monitor does not know: the agent
+    // must refuse to come up with it.
+    detail::RecordRow row;
+    ASSERT_TRUE(cluster->Records().Get(1, &row));
+    row.uuid = "00000000-0000-4000-8000-000000000000";
+    cluster->Records().Upsert(row);
+    node.Stop();
+    EXPECT_THROW(node.Start(), std::runtime_error);
+    EXPECT_EQ(node.OsdId(), osd);
+}
+
+TEST_F(AgentControlPlaneTest, ScaleInKeepsTheIdentity)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    auto& node = cluster->GetNode(1);
+    const int osd = node.OsdId();
+
+    node.RemoveFromCluster();
+    EXPECT_EQ(node.OsdId(), osd);
+    EXPECT_EQ(node.State(), detail::RecordState::kRegistered);
+    ExpectMonInOsds({0});
+
+    node.AddToCluster();
+    EXPECT_EQ(node.OsdId(), osd);
+    EXPECT_EQ(node.State(), detail::RecordState::kJoined);
+    ExpectView("images", {0, 1});
+}
+
+TEST_F(AgentControlPlaneTest, PurgeRotatesTheUuid)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    auto& node = cluster->GetNode(1);
+    const int osd = node.OsdId();
+    detail::RecordRow before;
+    ASSERT_TRUE(cluster->Records().Get(1, &before));
+    const std::string uuid = before.uuid;
+
+    node.RemoveFromCluster();
+    node.Retire();
+    detail::WaitFor(config.poll_interval, config.convergence_timeout, "osd down", [&] {
+        for (const auto& row : admin->GetOsdStatus())
+            if (row.id == osd) return !row.up;
+        return false;
+    });
+    node.Purge();
+
+    // The next registration uses a fresh UUID and the monitor allocates again.
+    node.Start();
+    EXPECT_GE(node.OsdId(), 0);
+    detail::RecordRow after;
+    ASSERT_TRUE(cluster->Records().Get(1, &after));
+    EXPECT_NE(after.uuid, uuid);
+    EXPECT_EQ(after.state, detail::RecordState::kRegistered);
+}
+
+TEST_F(AgentControlPlaneTest, ControllerRejectsCommandsBeforeTheAgent)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    ExpectView("images", {0, 1});
+
+    // The controller answers on its own: the agent is never asked.
+    EXPECT_THROW(cluster->GetNode(0).AddToCluster(), std::runtime_error);
+    EXPECT_THROW(cluster->GetNode(1).Retire(), std::runtime_error);
+    EXPECT_THROW(cluster->GetNode(0).Purge(), std::runtime_error);
+    ExpectView("images", {0, 1});
+}
+
+TEST_F(AgentControlPlaneTest, ControllerUndoesAnAutomaticMarkIn)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    auto& node = cluster->GetNode(1);
+    node.RemoveFromCluster();
+    ExpectMonInOsds({0});
+
+    // A monitor policy marks the OSD in again; the controller puts it back out
+    // because its record does not say the node is in the cluster.
+    node.MarkIn();
+    node.Reconcile();
+    ExpectMonInOsds({0});
+}
+
+TEST_F(AgentControlPlaneTest, RetireNeedsScaleInAndPurgeReleasesTheId)
+{
+    cluster->AddGroup().CreatePool("data", 2, {"images"});
+    cluster->Start();
+    auto& node = cluster->GetNode(1);
+    const int osd = node.OsdId();
+
+    // Phase 1 refuses while the node still takes part in the cluster.
+    EXPECT_THROW(node.Retire(), std::runtime_error);
+
+    node.RemoveFromCluster();
+    node.Retire();
+    EXPECT_EQ(node.State(), detail::RecordState::kStandalone);
+    // A retired node must not come back on its own.
+    EXPECT_THROW(node.StartHeartbeat(), std::runtime_error);
+
+    // Phase 2 needs the monitor to consider the OSD down.
+    detail::WaitFor(config.poll_interval, config.convergence_timeout, "osd down", [&] {
+        for (const auto& row : admin->GetOsdStatus())
+            if (row.id == osd) return !row.up;
+        return false;
+    });
+    node.Purge();
+    EXPECT_EQ(node.State(), detail::RecordState::kPurged);
+    EXPECT_EQ(node.OsdId(), -1);
+    for (const auto& row : admin->GetOsdStatus()) EXPECT_NE(row.id, osd);
 }
 
 }  // namespace

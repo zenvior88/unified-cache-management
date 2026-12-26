@@ -28,9 +28,11 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "KVAgent.h"
 #include "KVCluster.h"
 #include "detail/AgentCommand.h"
 #include "detail/Process.h"
+#include "detail/RecordTable.h"
 
 using namespace ucm::kv::simulator;
 using namespace ucm::kv::simulator::detail;
@@ -143,11 +145,105 @@ TEST(KVClusterTopologyTest, RecreateSharedPool)
     EXPECT_EQ(cluster.NodeIds(), std::vector<int>({4, 5}));
 }
 
+TEST(RecordTableTest, ControllerAdmissionRejectsConflicts)
+{
+    Directory directory;
+    RecordTable table(directory.path / "records.json");
+    RecordRow row;
+    row.node_id = 1;
+    row.osd_id = 5;
+    row.uuid = "uuid-1";
+    row.key = "key-1";
+    row.state = RecordState::kRegistered;
+    table.Upsert(row);
+
+    EXPECT_EQ(table.AdmitJoin(1), "");
+    EXPECT_EQ(table.AdmitLeave(1), "node is not in the cluster");
+    EXPECT_EQ(table.AdmitRetire(1), "");
+
+    row.state = RecordState::kJoined;
+    table.Upsert(row);
+    EXPECT_EQ(table.AdmitJoin(1), "node is already in the cluster");
+    EXPECT_EQ(table.AdmitRetire(1), "complete the scale-in first");
+
+    // Another node may not take an identity that is already recorded.
+    EXPECT_FALSE(table.AdmitRegister(2, "uuid-1").empty());
+    EXPECT_EQ(table.AdmitRegister(2, "uuid-2"), "");
+    EXPECT_EQ(table.AdmitStart(2), "");
+
+    row.state = RecordState::kStandalone;
+    table.Upsert(row);
+    EXPECT_EQ(table.AdmitStart(1), "node is retired");
+    EXPECT_EQ(table.AdmitJoin(1), "node is not available for joining");
+    EXPECT_EQ(table.AdmitPurge(1), "");
+}
+
+TEST(RecordTableTest, RowsSurviveAReload)
+{
+    Directory directory;
+    const auto path = directory.path / "records.json";
+    {
+        RecordTable table(path);
+        RecordRow row;
+        row.node_id = 4;
+        row.osd_id = 9;
+        row.uuid = "uuid-9";
+        row.key = "key-9";
+        row.state = RecordState::kJoined;
+        table.Upsert(row);
+    }
+    RecordTable reloaded(path);
+    const auto* row = reloaded.Find(4);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->osd_id, 9);
+    EXPECT_EQ(row->uuid, "uuid-9");
+    EXPECT_EQ(row->key, "key-9");
+    EXPECT_EQ(row->state, RecordState::kJoined);
+    EXPECT_TRUE(reloaded.UuidTaken("uuid-9", 5));
+}
+
+TEST(RecordTableTest, PendingRegistrationKeepsItsUuidAndPurgeRotatesIt)
+{
+    Directory directory;
+    RecordTable table(directory.path / "records.json");
+    RecordRow row;
+    row.node_id = 3;
+    row.uuid = "uuid-3";
+    row.state = RecordState::kPending;
+    table.Upsert(row);
+
+    // A registration that stopped half way continues with the same UUID.
+    EXPECT_EQ(table.AdmitStart(3), "");
+    EXPECT_EQ(table.AdmitRegister(3, "uuid-3"), "");
+    EXPECT_FALSE(table.AdmitRegister(3, "uuid-other").empty());
+    EXPECT_EQ(table.AdmitJoin(3), "node has no identity");
+
+    // After a purge the node may pick a fresh UUID, and a taken one is refused.
+    row.state = RecordState::kPurged;
+    row.uuid.clear();
+    table.Upsert(row);
+    EXPECT_EQ(table.AdmitStart(3), "");
+    EXPECT_EQ(table.AdmitRegister(3, "uuid-4"), "");
+
+    // A UUID another node already claims is refused for this one.
+    RecordRow other;
+    other.node_id = 9;
+    other.osd_id = 7;
+    other.uuid = "uuid-4";
+    other.key = "key-9";
+    other.state = RecordState::kRegistered;
+    table.Upsert(other);
+    EXPECT_TRUE(table.UuidTaken("uuid-4", 3));
+    EXPECT_FALSE(table.AdmitRegister(3, "uuid-4").empty());
+}
+
 class AgentWorkerTest : public testing::Test {
 protected:
     Directory directory;
 
-    std::unique_ptr<Process> start(int id, const fs::path& lib = SIMULATOR_FAKE_AGENT_LIB)
+    std::unique_ptr<Process> start(int id, const fs::path& lib = SIMULATOR_FAKE_AGENT_LIB,
+                                   int osd = -1, const std::string& uuid = "fixture-uuid",
+                                   const std::string& key = std::string{})
     {
         // Negative IDs select the client observer in this fixture.
         const bool client = id < 0;
@@ -168,10 +264,14 @@ protected:
             });
         else
             init.update({
-                {"id",        id              },
-                {"uuid",      "fixture-uuid"  },
-                {"address",   "127.0.0.1:6800"},
-                {"heartbeat", 2               }
+                {"dpu",          id              },
+                {"registerName", "client.admin" },
+                {"registerKey",  "dummy"        },
+                {"osdId",        osd            },
+                {"uuid",         uuid           },
+                {"key",          key.empty() ? Json() : Json(key)},
+                {"address",      "127.0.0.1:6800"},
+                {"heartbeat",    2              }
             });
 
         worker->call(init, 3);
@@ -182,9 +282,13 @@ protected:
 TEST_F(AgentWorkerTest, ResourceCommands)
 {
     auto node = start(0);
+    const auto identity = node->call({{cmd::Op, cmd::Identity}}, 2);
+    const int osd = identity.at("osd").get<int>();
+    ASSERT_GE(osd, 0);
+
     Json request;
     request["pool"] = "alpha";
-    request["ids"] = {0, 2};
+    request["ids"] = {osd};
     request["ns"] = "images";
 
     for (auto op : {cmd::CreatePool, cmd::CreateNamespace, cmd::DeleteNamespace, cmd::DeletePool}) {
@@ -201,10 +305,33 @@ TEST_F(AgentWorkerTest, ResourceCommands)
         EXPECT_EQ(line, expected);
     }
 
-    // The fixture rejects this member list through the completion callback.
-    request["ids"] = {0, 3};
+    // A DPU may not touch an OSD it does not own.
+    request["ids"] = {osd + 1};
+    request[cmd::Op] = cmd::CreatePool;
     EXPECT_THROW(node->call(request, 2), std::runtime_error);
     EXPECT_TRUE(node->running());
+}
+
+TEST_F(AgentWorkerTest, IdentityIsAllocatedOrReused)
+{
+    // No identity: the agent asks the monitor for one and reports it back.
+    auto node = start(3);
+    const auto allocated = node->call({{cmd::Op, cmd::Identity}}, 2);
+    const int osd = allocated.at("osd").get<int>();
+    ASSERT_GE(osd, 0);
+    node.reset();
+
+    // The controller side may hand the identity back; the agent reuses it.
+    auto reused = start(3, SIMULATOR_FAKE_AGENT_LIB, osd,
+                        allocated.at("uuid").get<std::string>(),
+                        allocated.at("key").get<std::string>());
+    const auto identity = reused->call({{cmd::Op, cmd::Identity}}, 2);
+    EXPECT_EQ(identity.at("osd").get<int>(), osd);
+    EXPECT_EQ(identity.at("key").get<std::string>(), allocated.at("key").get<std::string>());
+
+    // Retirement and purge are plain commands; the agent keeps no state.
+    EXPECT_EQ(reused->call({{cmd::Op, cmd::Retire}}, 2), true);
+    EXPECT_EQ(reused->call({{cmd::Op, cmd::Purge}}, 2), true);
 }
 
 TEST_F(AgentWorkerTest, UnknownCommandKeepsChannelUsable)

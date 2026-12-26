@@ -180,3 +180,27 @@ With KV_JITTER_SEED set, iteration N uses seed `KV_JITTER_SEED + N - 1`.
 Include `[concurrency]` in the pushed commit message to run these probes
 on the validation branch. A failing probe fails validation after the other
 suites have had a chance to run.
+
+## Identity, membership and retirement
+
+A node carries no OSD id. The simulator plays the controller side: it keeps one
+record row per node in `records.json`, refuses commands that must not run, and
+only then calls the agent. The agent itself keeps nothing.
+
+`KVNode::Start()` admits the start, hands the recorded identity to the agent, or
+asks the monitor for one by passing `osd_id = -1` together with a UUID the
+simulator generated. The identity the agent returns is written to the record.
+`AddToCluster()` admits the join, creates the CRUSH root and the namespaces,
+records `joined` and marks the OSD in. `RemoveFromCluster()` admits the leave,
+detaches the OSD, cleans the root when it became empty, marks the OSD out and
+records `registered`. An ordinary scale-in keeps the identity, so a later join
+reuses it. `Reconcile()` marks the OSD out again when the record does not say
+`joined`, which undoes an automatic mark-in by a monitor policy.
+
+`Retire()` is phase one of a permanent retirement: it stops the OSD and forbids
+every automatic restart. `Purge()` is phase two: it asks the monitor to purge the
+OSD, which releases the id for another node, and clears the record. Purge fails
+while the monitor still considers the OSD up.
+
+Tests speak in node ids and translate them with `OsdOf()`; the monitor decides
+which OSD id a node gets.

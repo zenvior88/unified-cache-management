@@ -37,7 +37,9 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <cctype>
 #include <random>
+#include <iomanip>
 #include <set>
 #include <sstream>
 #include <string>
@@ -164,6 +166,231 @@ enum class AgentState {
     BOOT_SENT,  // 已发 MOSDBoot, 等待 OSDMap确认
     ACTIVE,     // MON 已确认 up, 周期发 MOSDBeacon
 };
+
+namespace {
+
+bool ParseInt(std::string_view text, int32_t* out)
+{
+    const auto begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string_view::npos) { return false; }
+    const auto end = text.find_last_not_of(" \t\r\n");
+    text = text.substr(begin, end - begin + 1);
+    bool negative = false;
+    if (text.front() == '-') {
+        negative = true;
+        text.remove_prefix(1);
+    }
+    if (text.empty() || text.size() > 10) { return false; }
+    int64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') { return false; }
+        value = value * 10 + (c - '0');
+    }
+    if (value > INT32_MAX) { return false; }
+    *out = negative ? -static_cast<int32_t>(value) : static_cast<int32_t>(value);
+    return true;
+}
+
+// Walks a path of object names. An array on the way is searched element wise,
+// so {"auth":[{"auth_entities":{"key":"AQ..."}}]} resolves through
+// {"auth", "auth_entities", "key"}.
+bool JsonFieldAt(JSONObj* node, const std::vector<const char*>& path, std::string* out)
+{
+    if (node == nullptr) { return false; }
+    if (path.empty()) {
+        *out = node->get_data();
+        return true;
+    }
+    if (node->is_array()) {
+        for (auto it = node->find_first(); !it.end(); ++it) {
+            if (JsonFieldAt(*it, path, out)) { return true; }
+        }
+        return false;
+    }
+    return JsonFieldAt(node->find_obj(path.front()),
+                       std::vector<const char*>(path.begin() + 1, path.end()), out);
+}
+
+bool JsonParse(const std::string& raw, JSONParser* parser)
+{
+    return parser->parse(raw.c_str(), static_cast<int>(raw.size()));
+}
+
+// "osd new" answers {"created_osd":{"osdid":N}} and older monitors answer the
+// bare id. Anything else is a parse failure, never a guess.
+bool ExtractOsdId(const std::string& raw, int32_t* id)
+{
+    JSONParser parser;
+    std::string value;
+    if (JsonParse(raw, &parser)) {
+        for (const auto& path :
+             {std::vector<const char*>{"created_osd", "osdid"},
+              std::vector<const char*>{"osdid"}}) {
+            if (JsonFieldAt(&parser, path, &value) && ParseInt(value, id)) { return true; }
+        }
+        return false;
+    }
+    return ParseInt(raw, id);
+}
+
+// "auth get-or-create" answers {"auth":[{"auth_entities":{"key":"AQ..."}}]}.
+bool ExtractAuthKey(const std::string& raw, std::string* key)
+{
+    JSONParser parser;
+    if (!JsonParse(raw, &parser)) { return false; }
+    for (const auto& path :
+         {std::vector<const char*>{"auth", "auth_entities", "key"},
+          std::vector<const char*>{"auth", "key"}, std::vector<const char*>{"key"}}) {
+        if (JsonFieldAt(&parser, path, key) && !key->empty()) { return true; }
+    }
+    return false;
+}
+
+// "osd info" answers {"osd_info":{"osd":N,"uuid":"..."}}.
+bool ExtractOsdUuid(const std::string& raw, std::string* uuid)
+{
+    JSONParser parser;
+    if (!JsonParse(raw, &parser)) { return false; }
+    for (const auto& path :
+         {std::vector<const char*>{"osd_info", "uuid"}, std::vector<const char*>{"uuid"},
+          std::vector<const char*>{"osd_fsid"}}) {
+        if (JsonFieldAt(&parser, path, uuid) && !uuid->empty()) { return true; }
+    }
+    return false;
+}
+
+// Short lived monitor session that runs as the bootstrap entity. It exists only
+// to register an identity, to check a recorded one and to release it again; it
+// never runs an OSD and never serves clients.
+class MonCommandSession {
+public:
+    MonCommandSession() = default;
+    ~MonCommandSession() { Close(); }
+    MonCommandSession(const MonCommandSession&) = delete;
+    MonCommandSession& operator=(const MonCommandSession&) = delete;
+
+    int32_t Open(const std::string& mon_host, const std::string& entity, const std::string& key)
+    {
+        std::string client_name = entity;
+        const std::string prefix = "client.";
+        if (client_name.rfind(prefix, 0) == 0) { client_name = client_name.substr(prefix.size()); }
+        if (client_name.empty()) { return -EINVAL; }
+
+        CephInitParameters init_params(CEPH_ENTITY_TYPE_CLIENT);
+        init_params.name.set(CEPH_ENTITY_TYPE_CLIENT, client_name);
+        try {
+            cct = boost::intrusive_ptr<CephContext>(
+                common_preinit(init_params, CODE_ENVIRONMENT_LIBRARY, 0), false);
+        } catch (const std::system_error& error) {
+            const int value = error.code().value();
+            return value > 0 ? -value : (value < 0 ? value : -EIO);
+        }
+        int32_t r = cct->_conf.set_val("mon_host", mon_host);
+        if (r < 0) { return r; }
+        r = cct->_conf.set_val("key", key);
+        if (r < 0) { return r; }
+        cct->_conf.apply_changes(nullptr);
+        common_init_finish(cct.get());
+
+        pool = std::make_unique<ceph::async::io_context_pool>(1);
+        pool->start(1);
+        pool_started = true;
+
+        monc = std::make_shared<MonClient>(cct.get(), *pool);
+        r = monc->build_initial_monmap();
+        if (r < 0) { return r; }
+
+        const auto msg_type = cct->_conf.get_val<std::string>("ms_type");
+        messenger.reset(
+            Messenger::create(cct.get(), msg_type, entity_name_t::CLIENT(-1), "kv_register", 0));
+        if (!messenger) { return -ENOMEM; }
+        monc->set_messenger(messenger.get());
+        messenger->set_auth_client(monc.get());
+        messenger->set_auth_server(monc.get());
+        messenger->start();
+        messenger_started = true;
+
+        r = monc->init();
+        if (r < 0) { return r; }
+        monc_started = true;
+        return monc->authenticate(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
+    }
+
+    int32_t Command(const std::vector<std::string>& cmd, ceph::bufferlist* outbl,
+                    std::string* outs, std::chrono::seconds timeout = std::chrono::seconds(30))
+    {
+        if (!monc) { return -ENOTCONN; }
+        auto state = std::make_shared<CommandState>();
+        std::vector<std::string> command = cmd;
+        ceph::bufferlist inbl;
+        monc->start_mon_command(std::move(command), std::move(inbl), &state->out, &state->outs,
+                                new WaitContext(state));
+        std::unique_lock<std::mutex> lock(state->mtx);
+        if (!state->cv.wait_for(lock, timeout, [&state] { return state->done; })) {
+            // The context keeps the shared state alive, so a late reply lands
+            // in memory that is still valid; only this answer is lost.
+            return -ETIMEDOUT;
+        }
+        if (outbl != nullptr) { *outbl = state->out; }
+        if (outs != nullptr) { *outs = state->outs; }
+        return state->result < 0 ? state->result : 0;
+    }
+
+    void Close()
+    {
+        if (monc_started) {
+            monc->shutdown();
+            monc_started = false;
+        }
+        if (messenger_started) {
+            messenger->shutdown();
+            messenger->wait();
+            messenger_started = false;
+        }
+        if (pool_started) {
+            pool->stop();
+            pool_started = false;
+        }
+        messenger.reset();
+        monc.reset();
+        pool.reset();
+        cct.reset();
+    }
+
+private:
+    struct CommandState {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool done = false;
+        int result = 0;
+        std::string outs;
+        ceph::bufferlist out;
+    };
+
+    struct WaitContext : public Context {
+        std::shared_ptr<CommandState> state;
+
+        explicit WaitContext(std::shared_ptr<CommandState> shared) : state(std::move(shared)) {}
+
+        void finish(int r) override
+        {
+            std::lock_guard<std::mutex> lock(state->mtx);
+            state->result = r;
+            state->done = true;
+            state->cv.notify_all();
+        }
+    };
+
+    boost::intrusive_ptr<CephContext> cct;
+    std::unique_ptr<ceph::async::io_context_pool> pool;
+    std::unique_ptr<Messenger> messenger;
+    std::shared_ptr<MonClient> monc;
+    bool pool_started = false;
+    bool messenger_started = false;
+    bool monc_started = false;
+};
+
+}  // namespace
 
 class KVOSDMapDispatcher final : public Dispatcher {
 public:
@@ -492,9 +719,17 @@ public:
         return 0;
     }
 
-    int init(const KVAgentConfig& config, AgentLogger* agent_logger) override
+    int init(const KVAgentConfig& config, AgentLogger* agent_logger, int32_t* osd_id_out,
+             std::string* osd_uuid_out, std::string* osd_key_out) override
     {
         logger = agent_logger;
+        // Report whatever identity this handle currently runs.
+        const auto report_identity = [&] {
+            if (osd_id_out != nullptr) { *osd_id_out = osd_id_; }
+            if (osd_uuid_out != nullptr) { *osd_uuid_out = osd_uuid_; }
+            if (osd_key_out != nullptr) { *osd_key_out = osd_key_; }
+        };
+        report_identity();
         const auto init_begin = std::chrono::steady_clock::now();
         const auto init_elapsed_ms = [&init_begin]() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -503,8 +738,9 @@ public:
         };
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "initializing OSD agent");
         AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "validating OSD agent configuration");
-        if (config.osd_id < 0 || config.mon_host.empty() || config.osd_key.empty() ||
-            config.osd_uuid.empty() || config.osd_mon_heartbeat_interval == 0) {
+        if (config.mon_host.empty() || config.osd_uuid.empty() ||
+            config.register_name.empty() || config.register_key.empty() ||
+            config.osd_mon_heartbeat_interval == 0 || config.addrs.empty()) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                       "invalid configuration: " + cpp_strerror(-EINVAL));
             return -EINVAL;
@@ -520,7 +756,12 @@ public:
                       "init: initialized=" + std::to_string(initialized) +
                           ", starting=" + std::to_string(starting) +
                           ", reinitializing_=" + std::to_string(reinitializing_));
-            if (initialized || starting) {
+            if (retire_requested_) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "this handle is retired, create a new one: " + cpp_strerror(-EPERM));
+            return -EPERM;
+        }
+        if (initialized || starting) {
                 if (reinitializing_ && config_changed(config, saved_config_)) {
                     AGENT_LOG(logger, ::agent::LogLevel::INFO,
                               "external re-config during IP switch, requesting yield");
@@ -534,7 +775,7 @@ public:
                     AGENT_LOG(logger, ::agent::LogLevel::INFO,
                               "init: external config changed, entering reconfig "
                               "rebuild, osd_id=" +
-                                  std::to_string(config.osd_id) + ", addrs=" + config.addrs);
+                                  std::to_string(osd_id_) + ", addrs=" + config.addrs);
                     reconfig_rebuild = true;
                 }
             } else {
@@ -573,6 +814,7 @@ public:
                               "restart heartbeat after re-config failed: " + cpp_strerror(hb));
                 }
             }
+            report_identity();
             return 0;
         }
 
@@ -581,10 +823,25 @@ public:
             current_addrs_ = config.addrs;
         }
 
+        // The caller either hands over an identity or asks the monitor for one.
+        // Nothing is stored here: the caller keeps the identity it gets back.
+        if (osd_id_ < 0 || config.osd_id != osd_id_ || config.osd_uuid != osd_uuid_) {
+            const int32_t identity_ret = resolve_identity(config);
+            if (identity_ret < 0) { return fail_init_without_healing(identity_ret); }
+            // Remember the identity the monitor allocated. Without this a later
+            // rebuild would see osd_id = -1 again and register once more, which
+            // would mark a joined OSD out.
+            std::lock_guard l(state_lock);
+            saved_config_.osd_id = osd_id_;
+            saved_config_.osd_uuid = osd_uuid_;
+            saved_config_.osd_key = osd_key_;
+        }
+        report_identity();
+
         CephInitParameters init_params(CEPH_ENTITY_TYPE_OSD);
-        init_params.name.set(CEPH_ENTITY_TYPE_OSD, std::to_string(config.osd_id));
+        init_params.name.set(CEPH_ENTITY_TYPE_OSD, std::to_string(osd_id_));
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "creating Ceph context for osd." + std::to_string(config.osd_id));
+                  "creating Ceph context for osd." + std::to_string(osd_id_));
         try {
             cct = boost::intrusive_ptr<CephContext>(
                 common_preinit(init_params, CODE_ENVIRONMENT_LIBRARY, 0), false);
@@ -599,9 +856,9 @@ public:
         }
         int r = cct->_conf.set_val("mon_host", config.mon_host);
         if (r < 0) { return fail_init(r, "failed to configure mon_host"); }
-        r = cct->_conf.set_val("key", config.osd_key);
+        r = cct->_conf.set_val("key", osd_key_);
         if (r < 0) { return fail_init(r, "failed to configure CephX key"); }
-        r = cct->_conf.set_val("osd_uuid", config.osd_uuid);
+        r = cct->_conf.set_val("osd_uuid", osd_uuid_);
         if (r < 0) { return fail_init(r, "failed to configure osd_uuid"); }
         // bind hb source IP to get_myaddrs().front()
         r = cct->_conf.set_val("ms_bind_before_connect", "true");
@@ -637,7 +894,7 @@ public:
         // A random nonce would cause the server to reject connections from
         // clients that don't know our nonce.
         messenger.reset(
-            Messenger::create(cct.get(), msg_type, entity_name_t::OSD(config.osd_id), "kv_osd", 0));
+            Messenger::create(cct.get(), msg_type, entity_name_t::OSD(osd_id_), "kv_osd", 0));
         if (!messenger) { return fail_init(-ENOMEM, "failed to create messenger"); }
         AGENT_LOG(
             logger, ::agent::LogLevel::INFO,
@@ -677,7 +934,7 @@ public:
         messenger->set_policy(CEPH_ENTITY_TYPE_CLIENT, Messenger::Policy::stateless_server(0));
 
         dispatcher = std::make_unique<KVOSDMapDispatcher>(
-            cct.get(), monc.get(), logger, config.osd_id,
+            cct.get(), monc.get(), logger, osd_id_,
             [this](epoch_t epoch, bool up) { handle_osdmap(epoch, up); });
         monc->set_messenger(messenger.get());
         // The messenger needs both auth_client (to authenticate ourselves
@@ -707,7 +964,7 @@ public:
             "[TIMING] init: monclient inited cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "authenticating osd." + std::to_string(config.osd_id) + " (timeout " +
+                  "authenticating osd." + std::to_string(osd_id_) + " (timeout " +
                       std::to_string(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS) + " seconds)");
         r = monc->authenticate(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
         if (r < 0) { return fail_init(r, "monclient authenticate failed"); }
@@ -730,7 +987,7 @@ public:
         if (superblock.osd_fsid.is_zero()) {
             return fail_init(-EINVAL, "osd_uuid must be configured");
         }
-        superblock.whoami = config.osd_id;
+        superblock.whoami = osd_id_;
         superblock.current_epoch = 0;
         superblock.weight = 1.0;
         boot_addrs = messenger->get_myaddrs();
@@ -779,6 +1036,11 @@ public:
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                       "agent is stopping: " + cpp_strerror(-ESHUTDOWN));
             return -ESHUTDOWN;
+        }
+        if (retire_requested_) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "node is retiring, heartbeat stays off: " + cpp_strerror(-EPERM));
+            return -EPERM;
         }
         if (heartbeat_running) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
@@ -866,6 +1128,205 @@ public:
         return online;
     }
 
+    // ---- identity and lifecycle ---------------------------------------------
+
+    // Cluster mutations need a running agent that has not been retired.
+    int32_t require_live_agent()
+    {
+        if (osd_id_ < 0) { return -ENOTCONN; }
+        std::lock_guard l(state_lock);
+        if (retire_requested_) { return -EPERM; }
+        return 0;
+    }
+
+    // A DPU may only move or remove the OSD it runs.
+    int32_t require_own_osds(const int32_t* ids, uint32_t count)
+    {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (ids[i] != osd_id_) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "refusing to touch osd." + std::to_string(ids[i]) +
+                              ", this DPU runs osd." + std::to_string(osd_id_));
+                return -EPERM;
+            }
+        }
+        return 0;
+    }
+
+    int32_t kv_agent_osd_in_async(KVAgentAsyncCallback cb, void* user_data) override
+    {
+        return async_dispatch([this]() { return kv_agent_osd_in_impl(); }, std::move(cb),
+                              user_data);
+    }
+
+    // Stops the OSD and forbids every automatic restart of this process: no
+    // boot, no heartbeat, no self healing. It sends no monitor command and keeps
+    // no state; the caller decides whether the DPU may be started again.
+    int32_t kv_agent_retire_async(KVAgentAsyncCallback cb, void* user_data) override
+    {
+        if (!cb) { return -EINVAL; }
+        {
+            std::lock_guard l(state_lock);
+            retire_requested_ = true;
+        }
+        stop_heal_thread();
+        stop_heartbeat();
+        // The queue is FIFO on a single worker, so this task starts after every
+        // task that was already queued and the OSD is fully stopped by then.
+        return async_dispatch(
+            [this]() {
+                shutdown();
+                return 0;
+            },
+            std::move(cb), user_data);
+    }
+
+    // Releases one OSD id on the monitor. It always runs through the bootstrap
+    // entity, because the purge deletes the OSD's own CephX entity.
+    int32_t kv_agent_purge_osd_async(KVAgentAsyncCallback cb, void* user_data) override
+    {
+        if (!cb) { return -EINVAL; }
+        return async_dispatch([this]() { return purge_impl(); }, std::move(cb), user_data);
+    }
+
+    int32_t purge_impl()
+    {
+        // Only the OSD this agent runs may be released.
+        const int32_t osd_id = osd_id_;
+        if (osd_id < 0) { return -ENOTCONN; }
+        KVAgentConfig config;
+        {
+            std::lock_guard l(state_lock);
+            config = saved_config_;
+        }
+        MonCommandSession session;
+        int32_t ret = session.Open(config.mon_host, config.register_name, config.register_key);
+        if (ret < 0) { return ret; }
+        ceph::bufferlist outbl;
+        std::string outs;
+        const std::string command = R"({"prefix":"osd purge-actual","id":)" +
+                                    std::to_string(osd_id) + R"(,"yes_i_really_mean_it":true})";
+        ret = session.Command({command}, &outbl, &outs);
+        if (ret == -EBUSY) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "purge refused: the monitor still considers the OSD up");
+            return -EBUSY;
+        }
+        if (ret < 0 && ret != -ENOENT) { return ret; }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "purge: osd." + std::to_string(osd_id) + " released on the monitor");
+        return 0;
+    }
+
+    // The caller either hands over an identity or asks the monitor for one. The
+    // agent keeps the result only for its own session and returns it through
+    // kv_agent_init; storing it is the caller's business.
+    int32_t resolve_identity(const KVAgentConfig& config)
+    {
+        MonCommandSession session;
+        int32_t ret = session.Open(config.mon_host, config.register_name, config.register_key);
+        if (ret < 0) { return ret; }
+
+        if (config.osd_id >= 0) {
+            ret = verify_identity(session, config);
+            if (ret < 0) { return ret; }
+            if (config.osd_key.empty()) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "an existing identity needs its CephX secret");
+                return -EINVAL;
+            }
+            osd_id_ = config.osd_id;
+            osd_uuid_ = config.osd_uuid;
+            osd_key_ = config.osd_key;
+            return 0;
+        }
+
+        ceph::bufferlist outbl;
+        std::string outs;
+        // The monitor allocates the id; a DPU never chooses one. The caller owns
+        // the UUID, so a retry asks for the same OSD again.
+        std::string command =
+            R"({"prefix":"osd new","uuid":")" + config.osd_uuid + R"(","format":"json"})";
+        ret = session.Command({command}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "osd new failed: " + cpp_strerror(ret));
+            return ret;
+        }
+        int32_t osd_id = -1;
+        if (!ExtractOsdId(outbl.to_str(), &osd_id) || osd_id < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "cannot parse the allocated osd id");
+            return -EIO;
+        }
+
+        // Let the monitor generate the CephX secret, with the smallest caps the
+        // agent needs: the OSD profile plus the pool and config commands it
+        // issues.
+        command = R"({"prefix":"auth get-or-create","entity":"osd.)" + std::to_string(osd_id) +
+                  R"(","caps":["mon","allow profile osd, allow command \"osd pool create\", )"
+                  R"(allow command \"osd pool delete\", allow command \"osd pool get\", )"
+                  R"(allow command \"osd pool ls\", allow command \"config get\"",)"
+                  R"("osd","allow *","mgr","allow profile osd"],"format":"json"})";
+        outbl.clear();
+        outs.clear();
+        ret = session.Command({command}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "auth get-or-create failed: " + cpp_strerror(ret));
+            return ret;
+        }
+        std::string key;
+        if (!ExtractAuthKey(outbl.to_str(), &key)) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "cannot read the generated CephX key");
+            return -EIO;
+        }
+
+        // A fresh identity stays out of the cluster until the caller joins it.
+        command = R"({"prefix":"osd out","ids":[")" + std::to_string(osd_id) + R"("]})";
+        outbl.clear();
+        outs.clear();
+        ret = session.Command({command}, &outbl, &outs);
+        if (ret < 0) {
+            // "osd new" creates the OSD in, so a failed "osd out" would leave a
+            // registered OSD in the cluster. Report it instead of hiding it.
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "cannot mark the new osd out: " + cpp_strerror(ret));
+            return ret;
+        }
+
+        osd_id_ = osd_id;
+        osd_uuid_ = config.osd_uuid;
+        osd_key_ = key;
+        return 0;
+    }
+
+    // A handed over identity is only usable while the monitor still maps it to
+    // the same UUID. Anything else means the id now belongs to somebody else.
+    int32_t verify_identity(MonCommandSession& session, const KVAgentConfig& config)
+    {
+        ceph::bufferlist outbl;
+        std::string outs;
+        const std::string command = R"({"prefix":"osd info","id":)" +
+                                    std::to_string(config.osd_id) + R"(,"format":"json"})";
+        const int32_t ret = session.Command({command}, &outbl, &outs);
+        if (ret == -ENOENT || ret == -EINVAL) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "osd." + std::to_string(config.osd_id) + " is not on the monitor");
+            return -EBUSY;
+        }
+        if (ret < 0) { return ret; }
+        std::string uuid;
+        if (!ExtractOsdUuid(outbl.to_str(), &uuid)) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "cannot read the uuid from osd info");
+            return -EIO;
+        }
+        if (uuid != config.osd_uuid) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "osd." + std::to_string(config.osd_id) + " belongs to another identity");
+            return -EBUSY;
+        }
+        return 0;
+    }
+
     // 添加 root
     // 所有 crush 修改 (建 root、建 rule、移 OSD) 在本地 CrushWrapper
     // 上完成, 再通过一次带 prior_version 的 osd crush set 提交; 版本冲突时重试.
@@ -880,6 +1341,12 @@ public:
         if (listSize > 0 && osdIdList == nullptr) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid osdIdList");
             return -1;
+        }
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+            const int32_t owner = require_own_osds(osdIdList, listSize);
+            if (owner < 0) { return owner; }
         }
 
         // 查询集群中所有已存在的 OSD (保持原校验行为)
@@ -924,6 +1391,12 @@ public:
         if (listSize > 0 && osdIdList == nullptr) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid osdIdList");
             return -1;
+        }
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+            const int32_t owner = require_own_osds(osdIdList, listSize);
+            if (owner < 0) { return owner; }
         }
 
         const auto rootName = make_crush_root_name(kvPoolName);
@@ -1005,6 +1478,10 @@ public:
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid kvPoolName");
             return -1;
         }
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+        }
         // -------- 使用已认证的 monc --------
         const auto kvnsNameString = make_ceph_pool_name(kvPoolName, kvnsName);
         if (kvnsNameString.empty()) {
@@ -1070,6 +1547,10 @@ public:
 
     int32_t kv_agent_delete_ceph_pool_impl(std::string_view kvPoolName, std::string_view kvnsName)
     {
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+        }
         const auto poolName = make_ceph_pool_name(kvPoolName, kvnsName);
         if (poolName.empty() || kvPoolName.find('\0') != std::string_view::npos ||
             kvnsName.find('\0') != std::string_view::npos) {
@@ -1106,9 +1587,32 @@ public:
         return 0;
     }
 
+    int32_t kv_agent_osd_in_impl()
+    {
+        const int32_t guard = require_live_agent();
+        if (guard < 0) { return guard; }
+        ceph::bufferlist outbl;
+        std::string outs;
+        const int32_t ret = mon_command_sync(
+            {R"({"prefix": "osd in", "ids": [")" + std::to_string(osd_id_) + R"("]})"}, &outbl,
+            &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "Failed to set osd." + std::to_string(osd_id_) + " in: " + outs);
+            return ret;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "osd." + std::to_string(osd_id_) + " set in: " + outs);
+        return 0;
+    }
+
     int32_t kv_agent_osd_out_impl()
     {
-        const int32_t osd_id = saved_config_.osd_id;
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+        }
+        const int32_t osd_id = osd_id_;
         ceph::bufferlist outbl;
         std::string outs;
         int32_t ret = mon_command_sync(
@@ -1126,7 +1630,11 @@ public:
 
     int32_t kv_agent_osd_crush_rm_impl()
     {
-        const int32_t osd_id = saved_config_.osd_id;
+        {
+            const int32_t guard = require_live_agent();
+            if (guard < 0) { return guard; }
+        }
+        const int32_t osd_id = osd_id_;
         return update_crush_map([&](CrushWrapper& crush, uint32_t /*version*/) -> int32_t {
             const std::string osd_name = "osd." + std::to_string(osd_id);
             if (!crush.name_exists(osd_name)) { return 0; }
@@ -1142,20 +1650,11 @@ public:
         });
     }
 
-    void set_timeout_down_callback(KVAgentTimeoutDownCb callback) override
-    {
-        {
-            std::lock_guard l(state_lock);
-            timeout_down_cb_ = callback;
-        }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "set timeout down callback: " +
-                      std::string(callback != nullptr ? "registered" : "cleared") + ", agent(" +
-                      std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
-    }
 
     int32_t kv_agent_is_crush_root_empty_impl(char* kvPoolName, uint32_t nameLen, bool* isEmpty)
     {
+        const int32_t guard = require_live_agent();
+        if (guard < 0) { return guard; }
         if (kvPoolName == nullptr || strnlen(kvPoolName, nameLen + 1) != nameLen ||
             isEmpty == nullptr) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid kvPoolName or isEmpty");
@@ -1668,8 +2167,9 @@ private:
 
     static bool config_changed(const KVAgentConfig& a, const KVAgentConfig& b)
     {
-        return a.osd_id != b.osd_id || a.mon_host != b.mon_host || a.osd_key != b.osd_key ||
-               a.osd_uuid != b.osd_uuid ||
+        return a.mon_host != b.mon_host || a.osd_id != b.osd_id || a.osd_uuid != b.osd_uuid ||
+               a.osd_key != b.osd_key || a.register_name != b.register_name ||
+               a.register_key != b.register_key ||
                a.osd_mon_heartbeat_interval != b.osd_mon_heartbeat_interval || a.addrs != b.addrs;
     }
 
@@ -1677,10 +2177,10 @@ private:
     {
         AGENT_LOG(lgr, ::agent::LogLevel::INFO,
                   "rebuild: rotate_ip=" + std::to_string(rotate_ip) +
-                      ", osd_id=" + std::to_string(cfg.osd_id) + ", addrs=" + cfg.addrs +
+                      ", osd_id=" + std::to_string(osd_id_) + ", addrs=" + cfg.addrs +
                       ", mon_host=" + cfg.mon_host);
         if (rotate_ip) { reinitializing_ = true; }
-        const int r = init(cfg, lgr);
+        const int r = init(cfg, lgr, nullptr, nullptr, nullptr);
         if (rotate_ip) { reinitializing_ = false; }
         return r;
     }
@@ -1838,7 +2338,7 @@ private:
     {
         {
             std::lock_guard l(state_lock);
-            if (timeout_down_fired_) { return; }
+            if (timeout_down_fired_ || retire_requested_) { return; }
             // 自愈窗口内保持对外在线，使盘框侧维持集群模式直到超阈值停机
             self_healing_ = true;
             externally_initialized_ = true;
@@ -1892,10 +2392,11 @@ private:
         stop_heal_thread();
     }
 
+    // The agent gives up after a long disconnect: it stops and clears its
+    // configuration. The caller notices through kv_agent_is_online.
     void stop_for_timeout_down()
     {
         AgentLogger* saved_logger = logger;
-        KVAgentTimeoutDownCb cb = nullptr;
         AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
                   "timeout down: entering, stopping heartbeat and clearing cluster config");
         {
@@ -1916,22 +2417,10 @@ private:
                 std::lock_guard l(state_lock);
                 saved_config_ = KVAgentConfig{};
                 current_addrs_.clear();
-                cb = timeout_down_cb_;
             }
         }
         AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
                   "timeout down: agent stopped heartbeat and cleared cluster config");
-        if (cb != nullptr) {
-            AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
-                      "timeout down: invoking panel cleanup callback, agent(" +
-                          std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
-            cb();
-        } else {
-            AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
-                      "timeout down: no panel cleanup callback registered, "
-                      "skip notifying panel to clean cluster config, agent(" +
-                          std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
-        }
     }
 
     void arm_boot()
@@ -1960,7 +2449,7 @@ private:
     // 哨兵值0表示首次发送, 初始化为 BOOT_RETRY_DELAY（编译期宏常量）。
     void send_boot()
     {
-        if (stopping || !initialized || !heartbeat_running) { return; }
+        if (stopping || !initialized || !heartbeat_running || retire_requested_) { return; }
 
         // 同步 OSDMap epoch 到 superblock.current_epoch 与 MOSDBoot.version,
         // 两者必须与 MON 当前 osdmap.get_epoch() 一致才能避免 boot 死循环:
@@ -2038,43 +2527,45 @@ private:
 
     void handle_osdmap(epoch_t epoch, bool up)
     {
-        std::lock_guard l(state_lock);
+        {
+            std::lock_guard l(state_lock);
 
-        // 更新 epoch
-        osdmap_epoch = epoch;
+            // 更新 epoch
+            osdmap_epoch = epoch;
 
-        // 守卫: stopping/未初始化/心跳未运行时不处理
-        if (stopping || !initialized || !heartbeat_running) { return; }
+            // 守卫: stopping/未初始化/心跳未运行时不处理
+            if (stopping || !initialized || !heartbeat_running) { return; }
 
-        switch (state) {
-            case AgentState::DOWN:
-                // DOWN 状态: 无论 up=true 还是 up=false 都忽略
-                // up=true: 未发 boot, 不期望被标 up
-                // up=false: 维持 DOWN
-                break;
+            switch (state) {
+                case AgentState::DOWN:
+                    // DOWN 状态: 无论 up=true 还是 up=false 都忽略
+                    // up=true: 未发 boot, 不期望被标 up
+                    // up=false: 维持 DOWN
+                    break;
 
-            case AgentState::BOOT_SENT:
-                if (up) {
-                    // BOOT_SENT + up=true -> ACTIVE
-                    state = AgentState::ACTIVE;
-                    // cancel retry 定时器 (expires_after 自动取消旧 pending)
-                    // 重置退避
-                    current_retry_delay = std::chrono::seconds{0};
-                    // 发送首个 beacon 并装填心跳定时器
-                    send_heartbeat(epoch);
-                    arm_heartbeat();
-                }
-                // BOOT_SENT + up=false -> 维持 BOOT_SENT (MON 尚未处理 boot, 继续等 retry)
-                break;
+                case AgentState::BOOT_SENT:
+                    if (up) {
+                        // BOOT_SENT + up=true -> ACTIVE
+                        state = AgentState::ACTIVE;
+                        // cancel retry 定时器 (expires_after 自动取消旧 pending)
+                        // 重置退避
+                        current_retry_delay = std::chrono::seconds{0};
+                        // 发送首个 beacon 并装填心跳定时器
+                        send_heartbeat(epoch);
+                        arm_heartbeat();
+                    }
+                    // BOOT_SENT + up=false -> 维持 BOOT_SENT (MON 尚未处理 boot, 继续等 retry)
+                    break;
 
-            case AgentState::ACTIVE:
-                if (up) {
-                    // ACTIVE + up=true -> 维持 ACTIVE, epoch 已更新
-                } else {
-                    // ACTIVE + up=false -> DOWN
-                    demote_to_down();
-                }
-                break;
+                case AgentState::ACTIVE:
+                    if (up) {
+                        // ACTIVE + up=true -> 维持 ACTIVE, epoch 已更新
+                    } else {
+                        // ACTIVE + up=false -> DOWN
+                        demote_to_down();
+                    }
+                    break;
+            }
         }
     }
 
@@ -2134,6 +2625,20 @@ private:
             starting = false;
         }
         trigger_healing(true);
+        return r;
+    }
+
+    // Identity failures must not trigger self healing: a foreign identity has
+    // to be reported, not retried.
+    int fail_init_without_healing(int32_t r)
+    {
+        {
+            std::lock_guard l(state_lock);
+            starting = false;
+            initialized = false;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                  "OSD agent not started: " + cpp_strerror(r));
         return r;
     }
 
@@ -2577,7 +3082,12 @@ private:
     epoch_t osdmap_epoch = 0;
     std::chrono::seconds boot_beacon_delay{0};
     AgentLogger* logger = nullptr;
-    KVAgentTimeoutDownCb timeout_down_cb_ = nullptr;
+
+    // ---- identity record and lifecycle ----
+    int32_t osd_id_ = -1;
+    std::string osd_uuid_;
+    std::string osd_key_;
+    bool retire_requested_ = false;  // guarded by state_lock
 
     // ---- DPU IP 切换 feature 状态 ----
     KVAgentConfig saved_config_;                                 // init时保存的完整配置副本

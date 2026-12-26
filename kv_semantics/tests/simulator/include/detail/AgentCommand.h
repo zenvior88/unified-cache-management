@@ -38,5 +38,9 @@ inline constexpr std::string_view CreatePool = "createPool";
 inline constexpr std::string_view DeletePool = "deletePool";
 inline constexpr std::string_view CreateNamespace = "createNamespace";
 inline constexpr std::string_view DeleteNamespace = "deleteNamespace";
+inline constexpr std::string_view Identity = "identity";
+inline constexpr std::string_view MarkIn = "in";
+inline constexpr std::string_view Retire = "retire";
+inline constexpr std::string_view Purge = "purge";
 
 }  // namespace ucm::kv::simulator::detail::cmd

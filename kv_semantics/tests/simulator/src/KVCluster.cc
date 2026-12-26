@@ -29,6 +29,7 @@
 #include <set>
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
+#include "detail/RecordTable.h"
 #include "detail/Process.h"
 
 namespace ucm::kv::simulator {
@@ -86,25 +87,28 @@ std::vector<int> KVCluster::NodeIds() const
     return ids;
 }
 
+detail::RecordTable& KVCluster::Records()
+{
+    if (!records)
+        records = std::make_unique<detail::RecordTable>(directory->path / "records.json");
+    return *records;
+}
+
 void KVCluster::RemoveNode(int id)
 {
     for (const auto& group : groups)
         for (const auto& [pool, spec] : group->pools)
             if (std::find(spec.node_ids.begin(), spec.node_ids.end(), id) != spec.node_ids.end())
                 throw std::logic_error("Delete the pool before removing a member");
-    auto& node = GetNode(id);
-    if (node.IsRunning())
-        node.MarkOut();
-    else if (!node.key.empty())
-        throw std::logic_error("Restart registered node before removal");
     nodes.erase(id);
 }
 
-// Allocate identities and fork workers before concurrent membership calls.
+// Start every worker before concurrent membership calls. Each agent registers
+// or reuses its own identity and stays out of the cluster until it joins.
 void KVCluster::PrepareNodes()
 {
     for (auto& [id, node] : nodes)
-        if (!node->IsRunning()) node->StartWorker(false);
+        if (!node->IsRunning()) node->StartWorker();
 }
 
 void KVCluster::Start()
@@ -127,12 +131,6 @@ void KVCluster::Stop()
 {
     for (auto& [id, node] : nodes) node->Stop();
 }
-detail::Process& KVCluster::Manager() const
-{
-    for (auto& [id, node] : nodes)
-        if (node->IsRunning()) return node->Worker();
-    throw std::logic_error("No running Agent");
-}
 namespace {
 std::string CheckedName(std::string_view value)
 {
@@ -142,29 +140,6 @@ std::string CheckedName(std::string_view value)
 }
 
 }  // namespace
-
-void KVCluster::PoolCommand(std::string_view action, std::string_view pool,
-                            const std::vector<int>& ids)
-{
-    if (ids.empty() || std::set<int>(ids.begin(), ids.end()).size() != ids.size())
-        throw std::invalid_argument("Expected distinct node IDs");
-    for (int id : ids) GetNode(id);
-    detail::Json request;
-    request[detail::cmd::Op] = std::string(action);
-    request["pool"] = CheckedName(pool);
-    request["ids"] = ids;
-    Manager().call(request, config.request_timeout);
-}
-
-void KVCluster::NamespaceCommand(std::string_view action, std::string_view pool,
-                                 std::string_view ns)
-{
-    detail::Json request;
-    request[detail::cmd::Op] = std::string(action);
-    request["pool"] = CheckedName(pool);
-    request["ns"] = CheckedName(ns);
-    Manager().call(request, config.request_timeout);
-}
 
 KVGroup& KVCluster::AddGroup()
 {
@@ -213,11 +188,9 @@ void KVGroup::Activate()
 {
     for (auto& [pool_key, pool] : pools) {
         if (pool.active) continue;
-        // MON has one global root name space. Keep KVNS names unchanged for the client.
-        auto root = prefix + pool_key;
-        cluster.PoolCommand(detail::cmd::CreatePool, root, pool.node_ids);
-        for (const auto& ns : pool.namespaces)
-            cluster.NamespaceCommand(detail::cmd::CreateNamespace, root, ns);
+        // Every member joins through its own agent: a node only ever touches
+        // the OSD the monitor assigned to it.
+        for (int id : pool.node_ids) cluster.GetNode(id).AddToCluster();
         pool.active = true;
     }
 }
@@ -227,9 +200,7 @@ void KVGroup::DeletePool(std::string_view pool_name)
     const auto pool_key = CheckedName(pool_name);
     auto& pool = pools.at(pool_key);
     if (pool.active) {
-        for (const auto& ns : pool.namespaces)
-            cluster.NamespaceCommand(detail::cmd::DeleteNamespace, prefix + pool_key, ns);
-        cluster.PoolCommand(detail::cmd::DeletePool, prefix + pool_key, pool.node_ids);
+        for (int id : pool.node_ids) cluster.GetNode(id).RemoveFromCluster();
     }
     auto node_ids = std::move(pool.node_ids);
     pools.erase(pool_key);

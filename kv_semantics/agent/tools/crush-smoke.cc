@@ -100,6 +100,7 @@ int main(int argc, const char** argv)
     const char* log_dir = get_arg(argc, argv, "--log-dir");
     const char* wait_arg = get_arg(argc, argv, "--wait");
     const char* pool_name = get_arg(argc, argv, "--pool-name");
+    const char* osd_uuid = get_arg(argc, argv, "--osd-uuid");
     const char* ns_name = get_arg(argc, argv, "--ns-name");
     bool flag_create_only = has_flag(argc, argv, "--create-only");
     bool flag_delete_only = has_flag(argc, argv, "--delete-only");
@@ -109,7 +110,7 @@ int main(int argc, const char** argv)
                      "--client-name <client.name> --client-key <raw-cephx-key> "
                      "[--log-dir <directory>] [--wait <seconds>] "
                      "[--pool-name <kvpool-name>] [--ns-name <kvns-name>] "
-                     "[--create-only] [--delete-only]"
+                     "[--osd-uuid <uuid>] [--create-only] [--delete-only]"
                   << std::endl;
         return EXIT_FAILURE;
     }
@@ -130,24 +131,39 @@ int main(int argc, const char** argv)
         return EXIT_FAILURE;
     }
 
+    // The controller side owns the UUID; the monitor allocates the OSD id.
+    const std::string uuid =
+        osd_uuid ? osd_uuid : "bffe722f-e279-4919-99cb-82f9584172b4";
     kv_osd_agent_config config{};
-    config.mon_host = mon_host;
-    config.osd_keyring = client_key;
-    config.osd_id = 0;  // dummy OSD id, not used for crush operations
     config.dpu_id = 0;
-    config.osd_uuid = "bffe722f-e279-4919-99cb-82f9584172b4";
+    config.mon_host = mon_host;
+    config.log_dir = log_dir;
+    config.osd_id = -1;
+    config.osd_uuid = uuid.c_str();
+    config.register_name = client_name;
+    config.register_key = client_key;
     config.osd_mon_heartbeat_interval = 10;
     config.boot_beacon_delay = 5;
     config.addrs = "0.0.0.0:0";
+    kv_agent_identity identity{};
 
     int32_t result =
-        kv_agent_init(agent, &config, KV_OSD_AGENT_ABI_VERSION, sizeof(config), log_dir);
+        kv_agent_init(agent, &config, KV_OSD_AGENT_ABI_VERSION, sizeof(config), &identity);
     if (result < 0) {
         std::cerr << "kv_agent_init failed: " << result << std::endl;
         kv_agent_destroy(agent);
         return EXIT_FAILURE;
     }
     std::cerr << "[trace] kv_agent_init succeeded" << std::endl;
+
+    if (identity.osd_id < 0) {
+        std::cerr << "the monitor did not allocate an OSD identity" << std::endl;
+        kv_agent_destroy(agent);
+        return EXIT_FAILURE;
+    }
+    // A DPU may only move its own OSD.
+    int32_t osdIdList_empty[1] = {identity.osd_id};
+    std::cerr << "[trace] this DPU owns osd." << identity.osd_id << std::endl;
 
     // Give the agent time to connect and authenticate
     std::this_thread::sleep_for(std::chrono::seconds(wait_seconds));
@@ -166,7 +182,6 @@ int main(int argc, const char** argv)
             return EXIT_FAILURE;
         }
 
-        int32_t osdIdList_empty[1] = {0};
         std::cerr << "[trace] calling kv_agent_delete_crush_root pool=" << pool_name_str
                   << std::endl;
         ASYNC_CALL(kv_agent_delete_crush_root_async(agent, const_cast<char*>(pool_name_str.c_str()),
@@ -186,8 +201,6 @@ int main(int argc, const char** argv)
         std::cerr << "[trace] === create phase ===" << std::endl;
 
         // Step 1: Create CRUSH root
-        // Note: For a real test, you would pass actual OSD IDs
-        int32_t osdIdList_empty[1] = {0};
         std::cerr << "[trace] calling kv_agent_create_crush_root pool=" << pool_name_str
                   << std::endl;
         ASYNC_CALL(kv_agent_create_crush_root_async(agent, const_cast<char*>(pool_name_str.c_str()),
@@ -242,7 +255,6 @@ int main(int argc, const char** argv)
         // Create only mode
         std::cerr << "[trace] === create-only mode ===" << std::endl;
 
-        int32_t osdIdList_empty[1] = {0};
         std::cerr << "[trace] calling kv_agent_create_crush_root pool=" << pool_name_str
                   << std::endl;
         ASYNC_CALL(kv_agent_create_crush_root_async(agent, const_cast<char*>(pool_name_str.c_str()),

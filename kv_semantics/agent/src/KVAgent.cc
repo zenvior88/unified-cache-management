@@ -7,8 +7,11 @@
 
 #include "KVAgent.h"
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 #include "KVAgentImpl.h"
 
 // 存储侧日志固定目录, 运行环境暂定不可修改.
@@ -18,6 +21,19 @@ struct kv_agent_handle {
     agent::AgentLogger logger;
     std::unique_ptr<agent::KVAgentImpl> impl;
 };
+
+namespace {
+
+void ToRawIdentity(int32_t osd_id, const std::string& uuid, const std::string& key,
+                   kv_agent_identity* raw)
+{
+    std::memset(raw, 0, sizeof(*raw));
+    raw->osd_id = osd_id;
+    std::snprintf(raw->osd_uuid, sizeof(raw->osd_uuid), "%s", uuid.c_str());
+    std::snprintf(raw->osd_keyring, sizeof(raw->osd_keyring), "%s", key.c_str());
+}
+
+}  // namespace
 
 extern "C" KV_AGENT_EXPORT uint32_t kv_agent_get_abi_version(void)
 {
@@ -46,7 +62,7 @@ extern "C" KV_AGENT_EXPORT kv_agent_handle* kv_agent_create(void)
 extern "C" KV_AGENT_EXPORT int32_t kv_agent_init(kv_agent_handle* agent,
                                                  const kv_osd_agent_config* config,
                                                  uint32_t abi_version, size_t config_size,
-                                                 const char* log_dir)
+                                                 kv_agent_identity* identity)
 {
     if (!agent || !agent->impl) {
         AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
@@ -54,17 +70,19 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_init(kv_agent_handle* agent,
         return INVALID_AGENT_HANDLE;
     }
 
-    int r = agent->logger.init(KV_AGENT_LOG_DIR, "kv_agent");
-    if (r < 0) {
+    if (!config || !identity) {
         AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
-                  "failed to initialize file logging: " + std::to_string(r));
-        return r;
+                  "invalid configuration or identity pointer: " + std::to_string(-EINVAL));
+        return -EINVAL;
     }
 
-    if (!config) {
+    const int r = agent->logger.init(config->log_dir != nullptr ? config->log_dir
+                                                                : KV_AGENT_LOG_DIR,
+                                     "kv_agent");
+    if (r < 0) {
         AGENT_LOG(&agent->logger, ::agent::LogLevel::ERROR,
-                  "invalid configuration pointer: " + std::to_string(-EINVAL));
-        return -EINVAL;
+                  "failed to initialize file logging: " + std::to_string(r));
+        return r;
     }
 
     if (abi_version != KV_OSD_AGENT_ABI_VERSION) {
@@ -79,10 +97,11 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_init(kv_agent_handle* agent,
         return -EINVAL;
     }
 
-    if (config->osd_id < 0 || !config->mon_host || config->mon_host[0] == '\0' ||
-        !config->osd_keyring || config->osd_keyring[0] == '\0' || !config->osd_uuid ||
-        config->osd_uuid[0] == '\0' || config->osd_mon_heartbeat_interval == 0 || !config->addrs ||
-        config->addrs[0] == '\0') {
+    if (!config->mon_host || config->mon_host[0] == '\0' || !config->osd_uuid ||
+        config->osd_uuid[0] == '\0' || !config->register_name ||
+        config->register_name[0] == '\0' || !config->register_key ||
+        config->register_key[0] == '\0' || config->osd_mon_heartbeat_interval == 0 ||
+        !config->addrs || config->addrs[0] == '\0') {
         AGENT_LOG(&agent->logger, ::agent::LogLevel::ERROR,
                   "invalid configuration: " + std::to_string(-EINVAL));
         return -EINVAL;
@@ -90,16 +109,24 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_init(kv_agent_handle* agent,
 
     agent::KVAgentConfig impl_config{
         .dpu_id = config->dpu_id,
-        .osd_id = config->osd_id,
         .mon_host = config->mon_host,
-        .osd_key = config->osd_keyring,
+        .osd_id = config->osd_id,
         .osd_uuid = config->osd_uuid,
+        .osd_key = config->osd_keyring != nullptr ? config->osd_keyring : "",
+        .register_name = config->register_name,
+        .register_key = config->register_key,
         .osd_mon_heartbeat_interval = config->osd_mon_heartbeat_interval,
         .boot_beacon_delay = config->boot_beacon_delay,
         .addrs = config->addrs,
     };
 
-    return agent->impl->init(impl_config, &agent->logger);
+    int32_t osd_id = -1;
+    std::string uuid;
+    std::string key;
+    const int result = agent->impl->init(impl_config, &agent->logger, &osd_id, &uuid, &key);
+    if (result < 0) { return result; }
+    ToRawIdentity(osd_id, uuid, key, identity);
+    return 0;
 }
 
 extern "C" KV_AGENT_EXPORT int32_t kv_agent_is_initialized(kv_agent_handle* agent)
@@ -152,6 +179,58 @@ extern "C" KV_AGENT_EXPORT void kv_agent_destroy(kv_agent_handle* agent) { delet
 // 回调签名: void cb(int32_t result, void *user_data)
 // result 为操作返回值; user_data 由调用方透传.
 // agent 内部线程池执行 sync 实现, 完成后在 worker 线程内调用 cb.
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_in_async(kv_agent_handle* agent,
+                                                         kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_osd_in_async([cb](int32_t result, void* ud) { cb(result, ud); },
+                                              user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_out_async(kv_agent_handle* agent,
+                                                          kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_osd_out_async([cb](int32_t result, void* ud) { cb(result, ud); },
+                                               user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_retire_async(kv_agent_handle* agent,
+                                                         kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_retire_async([cb](int32_t result, void* ud) { cb(result, ud); },
+                                              user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_purge_osd_async(kv_agent_handle* agent,
+                                                            kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_purge_osd_async([cb](int32_t result, void* ud) { cb(result, ud); },
+                                                user_data);
+}
+
 extern "C" KV_AGENT_EXPORT int32_t kv_agent_create_crush_root_async(
     kv_agent_handle* agent, char* kvPoolName, uint32_t nameLen, int32_t* osdIdList,
     uint32_t listSize, kv_agent_async_cb cb, void* user_data)
@@ -212,19 +291,6 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_delete_ceph_pool_async(
         [cb](int32_t result, void* ud) { cb(result, ud); }, user_data);
 }
 
-extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_out_async(kv_agent_handle* agent,
-                                                          kv_agent_async_cb cb, void* user_data)
-{
-    if (!agent || !agent->impl || !cb) {
-        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
-                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
-        return -EINVAL;
-    }
-
-    return agent->impl->kv_agent_osd_out_async([cb](int32_t result, void* ud) { cb(result, ud); },
-                                               user_data);
-}
-
 extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_crush_rm_async(kv_agent_handle* agent,
                                                                kv_agent_async_cb cb,
                                                                void* user_data)
@@ -254,15 +320,3 @@ kv_agent_is_crush_root_empty_async(kv_agent_handle* agent, char* kvPoolName, uin
         user_data);
 }
 
-extern "C" KV_AGENT_EXPORT int32_t kv_agent_set_timeout_down_callback(kv_agent_handle* agent,
-                                                                      void (*callback)(void))
-{
-    if (!agent || !agent->impl) {
-        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
-                  "invalid agent handle: " + std::to_string(-EINVAL));
-        return -EINVAL;
-    }
-
-    agent->impl->set_timeout_down_callback(callback);
-    return 0;
-}
