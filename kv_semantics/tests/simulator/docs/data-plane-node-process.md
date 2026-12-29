@@ -63,7 +63,7 @@ A namespace is a logical space in the pool, not a client or buffer owner.
 device serves. `EntryCount()`
 counts stored keys across namespaces, not requests.
 
-In live Ceph tests, use `tests::CreateCephClient(config)` instead. Configure the
+In live Ceph tests, use `tests::CreateLiveViewClient(config)` instead. Configure the
 M800 provider and Client Agent from the isolated MON, then pass the same client
 to `tests::ClientIo`. The client reads its namespace snapshots and endpoints
 from Ceph and refreshes them itself. Do not populate its routing view from a

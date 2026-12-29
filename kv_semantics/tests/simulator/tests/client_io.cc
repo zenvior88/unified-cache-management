@@ -78,7 +78,7 @@ kv::KvClientConfig EndpointConfig(const EndpointList& nodes)
 }
 }  // namespace
 
-std::unique_ptr<kv::KvClient> CreateCephClient(const kv::KvClientConfig& config)
+std::unique_ptr<kv::KvClient> CreateLiveViewClient(const kv::KvClientConfig& config)
 {
     if (config.attrs.at("view.provider") != "m800") {
         throw std::invalid_argument("live IO requires the M800 view provider");

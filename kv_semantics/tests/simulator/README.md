@@ -14,7 +14,7 @@ The simulator models the storage device, not the KV client. A pool combines
 storage from several nodes. A namespace is a logical space within the pool.
 The test owns a production `kv::KvClient`; it is not bound to a namespace.
 A client may serve requests for several namespaces. With a live isolated MON,
-`tests::CreateCephClient(config)` configures the production M800 view to read
+`tests::CreateLiveViewClient(config)` configures the production M800 view to read
 members and endpoints through the Client Agent from Ceph. The test observes the
 client's published snapshots; it does not build the routing view itself.
 

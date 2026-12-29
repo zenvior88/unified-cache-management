@@ -35,16 +35,19 @@
 
 namespace sim::tests {
 
-// The three ways a test gets a production client, named after what the client
-// talks to. Transport settings are not a view: the live M800 client takes its
-// addresses from Ceph, the other two take a static list of device endpoints.
+// The three ways a test gets a production client. Every storage enclosure takes
+// its view from Ceph, so that is not what tells these apart: what differs is
+// who hands the client its endpoints and namespace membership, and which
+// transport carries the requests.
 kv::TransportConfig DeviceTransport(kv::NodeId id);
-// The live path: the config carries the addresses the M800 view supplied.
-std::unique_ptr<kv::KvClient> CreateCephClient(const kv::KvClientConfig& config);
-// The data-plane process of every node in the list, over the socket transport.
+// Endpoints and membership come from the view provider named in the config,
+// never from the test. The requests still travel over the socket transport to
+// the data-plane process of every node the view names.
+std::unique_ptr<kv::KvClient> CreateLiveViewClient(const kv::KvClientConfig& config);
+// A static endpoint list, over the socket transport to the node processes.
 std::unique_ptr<kv::KvClient> CreateNodeProcessClient(
     const EndpointList& nodes, kv::InferenceEngine engine = kv::InferenceEngine::GENERIC);
-// The in-process device, through the stub provider.
+// A static endpoint list, through the stub provider to the in-process device.
 std::unique_ptr<kv::KvClient> CreateInProcessClient(const EndpointList& nodes,
                                                     io::BackendPtr storage);
 

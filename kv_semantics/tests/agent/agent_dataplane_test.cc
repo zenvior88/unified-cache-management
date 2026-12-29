@@ -81,7 +81,7 @@ protected:
         for (const auto& osd : admin->GetOsdStatus()) {
             settings.transportConfigs.push_back(tests::DeviceTransport(osd.id));
         }
-        return tests::CreateCephClient(settings);
+        return tests::CreateLiveViewClient(settings);
     }
 
     // Observe the production client's own published snapshot. The expected
