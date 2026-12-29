@@ -89,7 +89,6 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${KV_SEMANTICS_ROOT}/include
         ${KV_SEMANTICS_ROOT}/metrics/include
-        ${KV_SEMANTICS_ROOT}/kv_test/include
         ${KV_SEMANTICS_ROOT}/src
         ${KV_SEMANTICS_ROOT}/src/client
         ${KV_SEMANTICS_ROOT}/src/client/task
@@ -100,7 +99,6 @@ if(BUILD_TESTING)
         ${KV_SEMANTICS_ROOT}/src/common/logger
         ${KV_SEMANTICS_ROOT}/src/common/runtime
         ${KV_SEMANTICS_ROOT}/src/common/utils
-        ${KV_SEMANTICS_ROOT}/src/common/third_party/xxhash
         ${KV_SEMANTICS_ROOT}/src/trans
         ${KV_SEMANTICS_ROOT}/src/trans/utils
         ${KV_SEMANTICS_ROOT}/src/trans_provider)
