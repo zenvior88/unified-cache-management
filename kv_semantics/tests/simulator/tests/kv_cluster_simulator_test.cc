@@ -32,8 +32,8 @@
 #include "detail/AgentCommand.h"
 #include "detail/Process.h"
 
-using namespace ucm::kv::simulator;
-using namespace ucm::kv::simulator::detail;
+using namespace sim;
+using namespace sim::detail;
 
 namespace {
 

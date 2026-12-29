@@ -25,6 +25,8 @@
 #include "KVClientAgentABI.h"
 #include "detail/AgentWorker.h"
 
+using namespace sim::detail;
+
 namespace {
 void client(int fd, const Json& msg)
 {

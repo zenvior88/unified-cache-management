@@ -39,7 +39,7 @@ function(add_agent_process target source)
 endfunction()
 
 add_agent_process(kv-osd-agent-worker src/OSDAgentWorker.cc)
-add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/KVNetworkFault.cc src/CephAdminAdapter.cc)
+add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/KVDataPlane.cc src/KVNetworkFault.cc src/CephAdminAdapter.cc)
 target_include_directories(kv_cluster_simulator PUBLIC include)
 target_link_libraries(kv_cluster_simulator PRIVATE kv_process)
 add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
@@ -64,6 +64,123 @@ if(BUILD_TESTING)
 
     set_tests_properties(kv_cluster_simulator_test PROPERTIES LABELS unit TIMEOUT 60)
 
+    option(KV_DATAPLANE_STUB "Build the data-plane stub core and its unit tests" OFF)
+    option(KV_DATAPLANE_ADAPTER "Build the provider adapter and the data-plane smoke test" OFF)
+    set(KV_DATAPLANE_KV_CLIENT_LIB "" CACHE FILEPATH
+        "Prebuilt libkv_client for the data-plane smoke test")
+    set(KV_SEMANTICS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+    if(KV_DATAPLANE_STUB)
+        # Self-contained: the core depends on the standard library only, so it
+        # builds without the Agent library and without a Ceph image.
+        add_library(kv_io_stub STATIC
+            src/detail/IoWire.cc
+            src/detail/IoStore.cc
+            src/detail/IoData.cc
+            src/detail/MemoryIoBackend.cc)
+        target_include_directories(kv_io_stub PUBLIC include)
+
+        # One io test target: what it is built from, what it links, what has to
+        # exist before it, and the ctest labels and timeout it runs with.
+        function(add_io_test target)
+            cmake_parse_arguments(ARG "" "LABELS;TIMEOUT"
+                "SOURCES;LINK;DEPENDS;INCLUDES;DEFINITIONS" ${ARGN})
+            if(ARG_UNPARSED_ARGUMENTS)
+                message(FATAL_ERROR
+                    "add_io_test(${target}): unknown arguments ${ARG_UNPARSED_ARGUMENTS}")
+            endif()
+            add_executable(${target} ${ARG_SOURCES})
+            if(ARG_INCLUDES)
+                target_include_directories(${target} PRIVATE ${ARG_INCLUDES})
+            endif()
+            target_link_libraries(${target} PRIVATE ${ARG_LINK})
+            if(ARG_DEFINITIONS)
+                target_compile_definitions(${target} PRIVATE ${ARG_DEFINITIONS})
+            endif()
+            if(ARG_DEPENDS)
+                add_dependencies(${target} ${ARG_DEPENDS})
+            endif()
+            add_test(NAME ${target} COMMAND ${target})
+            set_tests_properties(${target} PROPERTIES
+                LABELS "${ARG_LABELS}" TIMEOUT ${ARG_TIMEOUT})
+        endfunction()
+
+        add_io_test(io_stub_tests
+            SOURCES tests/io_wire_test.cc tests/io_backend_test.cc
+            LINK kv_io_stub GTest::Main
+            LABELS io-stub TIMEOUT 60)
+
+        # Contract test: the only place where the test-side codec and the
+        # production protocol implementation meet.
+        add_io_test(io_contract_tests
+            SOURCES tests/io_contract_test.cc
+                ${KV_SEMANTICS_ROOT}/src/trans/proto/kv_protocol.cc
+                ${KV_SEMANTICS_ROOT}/src/client/key_resolver.cc
+            INCLUDES include
+                ${KV_SEMANTICS_ROOT}/include
+                ${KV_SEMANTICS_ROOT}/src/trans
+                ${KV_SEMANTICS_ROOT}/src/trans/proto
+                ${KV_SEMANTICS_ROOT}/src/client
+                ${KV_SEMANTICS_ROOT}/src/common/third_party/xxhash
+            LINK kv_io_stub GTest::Main
+            LABELS io-stub TIMEOUT 60)
+
+        # Node process: the worker executable and the process-level test that
+        # starts it and talks to both channels. They live outside the core,
+        # because they need POSIX sockets and JSON.
+        add_executable(kv-memory-io-backend-worker src/MemoryIoBackendWorker.cc)
+        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_stub kv_process)
+
+        # The data plane as an execution body of a node: the node identity it
+        # shares, its own lifecycle, and the two failure levels.
+        add_io_test(io_node_dataplane_tests
+            SOURCES tests/io_node_dataplane_test.cc
+            LINK kv_io_stub kv_cluster_simulator kv_process GTest::Main
+            DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
+            DEPENDS kv-memory-io-backend-worker simulator_fake_agent
+            LABELS io-stub TIMEOUT 120)
+
+        # Optional end-to-end checks through the production client.
+        if(KV_DATAPLANE_ADAPTER AND KV_DATAPLANE_KV_CLIENT_LIB)
+            add_library(io_adapter STATIC
+                adapter/StubTransProvider.cc
+                adapter/SocketTransProvider.cc
+                tests/client_io.cc)
+            target_include_directories(io_adapter PUBLIC
+                include
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ${KV_SEMANTICS_ROOT}/include
+                ${KV_SEMANTICS_ROOT}/metrics/include
+                ${KV_SEMANTICS_ROOT}/src
+                ${KV_SEMANTICS_ROOT}/src/client
+                ${KV_SEMANTICS_ROOT}/src/client/task
+                ${KV_SEMANTICS_ROOT}/src/client/utils
+                ${KV_SEMANTICS_ROOT}/src/client/view
+                ${KV_SEMANTICS_ROOT}/src/common
+                ${KV_SEMANTICS_ROOT}/src/common/ds
+                ${KV_SEMANTICS_ROOT}/src/common/logger
+                ${KV_SEMANTICS_ROOT}/src/common/runtime
+                ${KV_SEMANTICS_ROOT}/src/common/utils
+                ${KV_SEMANTICS_ROOT}/src/trans
+                ${KV_SEMANTICS_ROOT}/src/trans/utils
+                ${KV_SEMANTICS_ROOT}/src/trans_provider)
+            target_link_libraries(io_adapter PUBLIC kv_io_stub
+                "${KV_DATAPLANE_KV_CLIENT_LIB}")
+            add_io_test(io_namespace_tests
+                SOURCES tests/io_namespace_test.cc
+                LINK io_adapter GTest::Main
+                LABELS io-dataplane TIMEOUT 120)
+
+            # The namespace over the data-plane process of every serving node:
+            # the same subject, with the node boundary in the way.
+            add_io_test(io_namespace_process_tests
+                SOURCES tests/io_namespace_process_test.cc
+                LINK io_adapter kv_cluster_simulator kv_process GTest::Main
+                DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
+                DEPENDS kv-memory-io-backend-worker simulator_fake_agent
+                LABELS io-dataplane TIMEOUT 180)
+        endif()
+    endif()
+
     set(KV_AGENT_LIBRARY "" CACHE FILEPATH "Agent library for real MON tests")
     if(KV_AGENT_LIBRARY)
         include(GoogleTest)
@@ -72,6 +189,19 @@ if(BUILD_TESTING)
             ../agent/agent_concurrency_test.cc)
         set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/ceph/run-kv-agent-cases.sh")
         add_agent_test(agent_control_plane_test ${sources})
+
+        # Management plus IO: needs both the real Agent library and the data-plane
+        # adapter, so it stays opt-in.
+        if(KV_DATAPLANE_STUB AND KV_DATAPLANE_ADAPTER AND KV_DATAPLANE_KV_CLIENT_LIB)
+            add_agent_test(agent_dataplane_test ../agent/agent_dataplane_test.cc)
+            target_link_libraries(agent_dataplane_test PRIVATE io_adapter)
+            gtest_add_tests(TARGET "${launcher}" SOURCES ../agent/agent_dataplane_test.cc
+                EXTRA_ARGS "$<TARGET_FILE:agent_dataplane_test>" TEST_LIST dataplane_cases)
+            set_tests_properties(${dataplane_cases} PROPERTIES
+                ENVIRONMENT "KV_AGENT_LIBRARY=${KV_AGENT_LIBRARY}"
+                LABELS "agent;dataplane;slow" RESOURCE_LOCK kv_mon TIMEOUT 900
+                FAIL_REGULAR_EXPRESSION "Running 0 tests")
+        endif()
 
         # CTest invokes the launcher with one exact GTest filter and one fresh MON.
         gtest_add_tests(TARGET "${launcher}" SOURCES ${sources}

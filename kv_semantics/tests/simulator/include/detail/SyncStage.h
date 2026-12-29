@@ -24,7 +24,7 @@
 
 #pragma once
 
-namespace ucm::kv::simulator::detail::stage {
+namespace sim::detail::stage {
 
 // Membership call stages used as SyncPoint coordinates. KVNode announces them
 // and tests order them. Both sides must use these names: a misspelled stage
@@ -43,4 +43,4 @@ inline constexpr char RemoveAfterDeleteNamespaces[] = "RemoveFromCluster:AfterDe
 inline constexpr char RemoveBeforeMarkOut[] = "RemoveFromCluster:BeforeMarkOut";
 inline constexpr char RemoveEnd[] = "RemoveFromCluster:End";
 
-}  // namespace ucm::kv::simulator::detail::stage
+}  // namespace sim::detail::stage

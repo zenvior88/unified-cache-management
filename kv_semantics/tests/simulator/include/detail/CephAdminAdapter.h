@@ -28,7 +28,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ucm::kv::simulator::detail {
+namespace sim::detail {
 struct OsdStatus {
     int id;
     bool up;
@@ -54,4 +54,4 @@ private:
     std::string hostAddress, helper;
 };
 
-}  // namespace ucm::kv::simulator::detail
+}  // namespace sim::detail

@@ -43,7 +43,7 @@
 #include "detail/Process.h"
 
 namespace agent_test {
-using namespace ucm::kv::simulator;
+using namespace sim;
 
 class AgentControlPlaneTest : public testing::Test {
 protected:

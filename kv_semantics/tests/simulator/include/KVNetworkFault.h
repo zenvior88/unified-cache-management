@@ -27,7 +27,7 @@
 #include "KVNode.h"
 #include "detail/Process.h"
 
-namespace ucm::kv::simulator {
+namespace sim {
 
 // Only for an isolated test network namespace with nft and NET_ADMIN.
 class KVNetworkFault {
@@ -46,4 +46,4 @@ private:
     std::string table;
 };
 
-}  // namespace ucm::kv::simulator
+}  // namespace sim

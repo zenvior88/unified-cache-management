@@ -23,16 +23,21 @@
  * */
 
 #pragma once
-// This executable owns exactly one Agent handle for its entire lifetime.
+// The parts every Agent worker executable needs: the library it loads, the
+// symbols it resolves from it, and the control loop of detail::Process. Both
+// worker executables include this, so it lives in sim::detail instead of an
+// anonymous namespace of its own.
 #include <cstdlib>
 #include <dlfcn.h>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include "detail/Process.h"
 
-namespace {
-using Json = nlohmann::json;
-void* library;
+namespace sim::detail {
+
+// The Agent library this worker loaded.
+inline void* library;
+
 template <class T>
 T symbol(const char* name)
 {
@@ -40,13 +45,14 @@ T symbol(const char* name)
     if (!address) throw std::runtime_error(std::string("Missing symbol ") + name);
     return reinterpret_cast<T>(address);
 }
+
 #define API(fn) symbol<decltype(&fn)>(#fn)
-void check(int rc)
+
+inline void check(int rc)
 {
     if (rc) throw std::runtime_error("Agent error " + std::to_string(rc));
 }
-using ucm::kv::simulator::detail::receivePacket;
-using ucm::kv::simulator::detail::sendPacket;
+
 template <class Action>
 void serve(int fd, Action action)
 {
@@ -68,11 +74,12 @@ void serve(int fd, Action action)
     }
 }
 
-const char* text(const Json& msg, const char* key)
+inline const char* text(const Json& msg, const char* key)
 {
     return msg.at(key).get_ref<const std::string&>().c_str();
 }
-int runWorker(int argc, char** argv, void (*entry)(int, const Json&))
+
+inline int runWorker(int argc, char** argv, void (*entry)(int, const Json&))
 {
     if (argc != 3) return 2;
     int fd = std::atoi(argv[2]);
@@ -93,4 +100,4 @@ int runWorker(int argc, char** argv, void (*entry)(int, const Json&))
     }
 }
 
-}  // namespace
+}  // namespace sim::detail

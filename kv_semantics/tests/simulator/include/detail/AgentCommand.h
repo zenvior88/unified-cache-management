@@ -25,7 +25,7 @@
 #pragma once
 #include <string_view>
 
-namespace ucm::kv::simulator::detail::cmd {
+namespace sim::detail::cmd {
 
 inline constexpr char Op[] = "op";
 
@@ -39,4 +39,4 @@ inline constexpr std::string_view DeletePool = "deletePool";
 inline constexpr std::string_view CreateNamespace = "createNamespace";
 inline constexpr std::string_view DeleteNamespace = "deleteNamespace";
 
-}  // namespace ucm::kv::simulator::detail::cmd
+}  // namespace sim::detail::cmd

@@ -28,8 +28,9 @@
 #include "detail/AgentCommand.h"
 #include "detail/AgentWorker.h"
 
+using namespace sim::detail;
+
 namespace {
-namespace cmd = ucm::kv::simulator::detail::cmd;
 
 void completed(int32_t rc, void* context)
 {
@@ -38,27 +39,27 @@ void completed(int32_t rc, void* context)
 
 void operate(kv_agent_handle* agent, const Json& msg)
 {
-    const std::string_view op = msg.at(cmd::Op).get_ref<const std::string&>();
-    if (op == cmd::StopHeartbeat) return check(API(kv_agent_stop_heartbeat)(agent));
-    if (op == cmd::StartHeartbeat) return check(API(kv_agent_start_heartbeat)(agent));
+    const std::string_view op = msg.at(sim::detail::cmd::Op).get_ref<const std::string&>();
+    if (op == sim::detail::cmd::StopHeartbeat) return check(API(kv_agent_stop_heartbeat)(agent));
+    if (op == sim::detail::cmd::StartHeartbeat) return check(API(kv_agent_start_heartbeat)(agent));
     // The owner enforces the timeout. Never free a pending callback context.
     std::promise<int> done;
     auto result = done.get_future();
-    if (op == cmd::MarkOut) {
+    if (op == sim::detail::cmd::MarkOut) {
         check(API(kv_agent_osd_out_async)(agent, completed, &done));
-    } else if (op == cmd::CrushRemove) {
+    } else if (op == sim::detail::cmd::CrushRemove) {
         check(API(kv_agent_osd_crush_rm_async)(agent, completed, &done));
-    } else if (op == cmd::CreatePool || op == cmd::DeletePool) {
+    } else if (op == sim::detail::cmd::CreatePool || op == sim::detail::cmd::DeletePool) {
         auto pool = msg.at("pool").get<std::string>();
         auto ids = msg.at("ids").get<std::vector<int32_t>>();
-        auto fn = op == cmd::CreatePool ? API(kv_agent_create_crush_root_async)
-                                        : API(kv_agent_delete_crush_root_async);
+        auto fn = op == sim::detail::cmd::CreatePool ? API(kv_agent_create_crush_root_async)
+                                                     : API(kv_agent_delete_crush_root_async);
         check(fn(agent, pool.data(), pool.size(), ids.data(), ids.size(), completed, &done));
-    } else if (op == cmd::CreateNamespace || op == cmd::DeleteNamespace) {
+    } else if (op == sim::detail::cmd::CreateNamespace || op == sim::detail::cmd::DeleteNamespace) {
         auto pool = msg.at("pool").get<std::string>();
         auto ns = msg.at("ns").get<std::string>();
-        auto fn = op == cmd::CreateNamespace ? API(kv_agent_create_ceph_pool_async)
-                                             : API(kv_agent_delete_ceph_pool_async);
+        auto fn = op == sim::detail::cmd::CreateNamespace ? API(kv_agent_create_ceph_pool_async)
+                                                          : API(kv_agent_delete_ceph_pool_async);
         check(fn(agent, pool.data(), pool.size(), ns.data(), ns.size(), completed, &done));
     } else {
         throw std::runtime_error("Unsupported command");
@@ -83,7 +84,7 @@ void osd(int fd, const Json& msg)
     check(API(kv_agent_init)(agent.get(), &cfg, KV_OSD_AGENT_ABI_VERSION, sizeof cfg, "."));
     check(API(kv_agent_start_heartbeat)(agent.get()));
     serve(fd, [&](const Json& request) {
-        if (request.at(cmd::Op) == cmd::CheckRootEmpty) {
+        if (request.at(sim::detail::cmd::Op) == sim::detail::cmd::CheckRootEmpty) {
             auto pool = request.at("pool").get<std::string>();
             bool empty = false;
             std::promise<int> done;

@@ -41,7 +41,7 @@
 #include "detail/CephAdminAdapter.h"
 #include "detail/Process.h"
 
-using namespace ucm::kv::simulator;
+using namespace sim;
 
 namespace {
 using agent_test::AgentControlPlaneTest;

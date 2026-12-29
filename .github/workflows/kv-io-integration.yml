@@ -1,0 +1,125 @@
+name: KV IO Integration
+
+# Manual only for now: the client must be built with the image toolchain, and
+# the vendored dependencies are not reachable from the container yet.
+on:
+  workflow_dispatch:
+
+jobs:
+  network-diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+    steps:
+      - name: Runner network environment
+        run: |
+          echo "== runner proxy =="
+          env | grep -i proxy || echo none
+          echo "== runner dns =="
+          getent hosts github.com || echo "runner DNS FAIL"
+
+      - name: Image basics and DNS on the default bridge
+        run: |
+          docker run --rm "$IMAGE" bash -lc "
+            echo == os ==; head -3 /etc/os-release
+            echo == resolv ==; cat /etc/resolv.conf || true
+            echo == proxy ==; env | grep -i proxy || echo none
+            echo == dns ==; getent hosts github.com || echo DNS_FAIL
+            echo == tools ==; for t in git curl wget apt-get yum dnf; do command -v \$t || echo missing \$t; done
+            echo == ca ==; ls -l /etc/ssl/certs/ca-certificates.crt 2>/dev/null || echo no_ca_bundle
+          "
+
+      - name: DNS on the host network
+        run: |
+          docker run --rm --network host "$IMAGE" bash -lc "
+            echo == dns-host-net ==; getent hosts github.com || echo DNS_FAIL
+          "
+
+      - name: Probe the git remotes from the image
+        run: |
+          docker run --rm "$IMAGE" bash -lc "
+            set -e
+            if ! command -v git >/dev/null; then
+              if command -v apt-get >/dev/null; then
+                apt-get update -qq && apt-get install -y --no-install-recommends git ca-certificates
+              elif command -v dnf >/dev/null; then
+                dnf install -y git ca-certificates
+              elif command -v yum >/dev/null; then
+                yum install -y git ca-certificates
+              fi
+            fi
+            git --version
+            echo == ls-remote github ==
+            GIT_CURL_VERBOSE=1 git ls-remote --heads https://github.com/fmtlib/fmt.git 2>&1 | tail -25 || echo LS_REMOTE_FAILED
+            echo == ls-remote gitcode ==
+            git ls-remote --heads https://gitcode.com/GitHub_Trending/fm/fmt.git 2>&1 | tail -5 || echo LS_REMOTE_FAILED
+          "
+
+  management-io:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Agent and smoke tools
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      # The image has no git and no CA bundle, so the vendored dependencies
+      # cannot be fetched until both are installed. Everything is built with the
+      # image toolchain, which keeps the client and the tests ABI compatible.
+      - name: Build the production KV client inside the image
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              apt-get update -qq
+              # Installed per run, not baked into the image.
+              apt-get install -y --no-install-recommends git ca-certificates python3-dev \
+                libfmt-dev libspdlog-dev zlib1g-dev
+              git config --global --add safe.directory "*"
+              rm -rf /build/src
+              cp -a /work /build/src
+              cmake -S /build/src -B /build/client -DCMAKE_BUILD_TYPE=Debug \
+                -DBUILD_UCM_SPARSE=OFF -DBUILD_UNIT_TESTS=OFF \
+                -DRUNTIME_ENVIRONMENT=simu -DBUILD_UCM_ASU=ON
+              cmake --build /build/client --target kv_client --parallel 4
+              client=$(find /build/client -name "libkv_client.so*" | head -1)
+              [ -n "$client" ] || { echo "libkv_client.so not found" >&2; exit 1; }
+              dirs=$(find /build/client -name "*.so*" -printf "%h\n" | sort -u | tr "\n" ":")
+              { echo "export KV_CLIENT_LIB=$client"; echo "export KV_CLIENT_LD=$dirs"; } > /build/client-env.sh
+              cat /build/client-env.sh'
+
+      - name: Build the simulator with the Agent library and the adapter
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              . /build/client-env.sh
+              cmake -S /work/kv_semantics/tests/simulator -B /build/simulator -DBUILD_TESTING=ON \
+                -DKV_AGENT_LIBRARY=/build/agent/lib/libkv_agent.so \
+                -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_ADAPTER=ON \
+                -DKV_DATAPLANE_KV_CLIENT_LIB="$KV_CLIENT_LIB"
+              cmake --build /build/simulator --parallel 4'
+
+      - name: Run the management plus IO cases
+        run: |
+          docker run --rm --init --network none \
+            -e KV_CEPH_PROFILE=fast \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              . /build/client-env.sh
+              export LD_LIBRARY_PATH="$KV_CLIENT_LD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              ctest --test-dir /build/simulator -L dataplane --no-tests=error --output-on-failure'

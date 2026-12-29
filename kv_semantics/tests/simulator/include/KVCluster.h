@@ -36,7 +36,7 @@
 #include "KVNode.h"
 #include "SyncPoint.h"
 
-namespace ucm::kv::simulator {
+namespace sim {
 namespace detail {
 class CephAdminAdapter;
 struct Directory;
@@ -131,4 +131,4 @@ private:
     int nextNode = 0;
 };
 
-}  // namespace ucm::kv::simulator
+}  // namespace sim

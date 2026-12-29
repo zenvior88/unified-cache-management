@@ -1,0 +1,97 @@
+name: KV IO Stub Core
+
+# Unit tests of the self-contained data-plane stub core: the test-side SQE/CQE
+# codec, the per node and namespace store, and the in-memory backend. They need
+# no Agent library and no Ceph image.
+
+on:
+  push:
+    branches: [ci/kv-agent-io-stub]
+    paths:
+      - '.github/workflows/kv-io-stub.yml'
+      - 'kv_semantics/tests/simulator/**'
+      - 'kv_semantics/tests/agent/**'
+      - 'kv_semantics/src/trans/proto/**'
+      - 'kv_semantics/src/client/**'
+      - 'kv_semantics/include/**'
+      - 'kv_semantics/src/common/third_party/xxhash/**'
+  pull_request:
+    paths:
+      - 'kv_semantics/tests/simulator/**'
+      - 'kv_semantics/tests/agent/**'
+      - 'kv_semantics/src/trans/proto/**'
+      - 'kv_semantics/src/client/**'
+      - 'kv_semantics/include/**'
+      - 'kv_semantics/src/common/third_party/xxhash/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kv-io-stub-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: io stub core unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ make libgtest-dev nlohmann-json3-dev
+
+      - name: Configure
+        run: cmake -S kv_semantics/tests/simulator -B build -DKV_DATAPLANE_STUB=ON
+
+      - name: Build
+        run: cmake --build build -j4
+
+      - name: Run io stub unit tests
+        run: ctest --test-dir build -L io-stub --no-tests=error --output-on-failure
+
+  dataplane:
+    name: data-plane smoke through the real client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ make libgtest-dev nlohmann-json3-dev libyaml-cpp-dev \
+            libfmt-dev libspdlog-dev zlib1g-dev
+
+      - name: Build the production KV client
+        run: |
+          cmake -S . -B repo-build -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_UCM_SPARSE=OFF -DBUILD_UNIT_TESTS=OFF \
+            -DRUNTIME_ENVIRONMENT=simu -DBUILD_UCM_ASU=ON
+          cmake --build repo-build --target kv_client -j4
+          find repo-build -name 'libkv_client.so*' -print
+
+      - name: Configure the simulator with the adapter
+        run: |
+          lib=$(find "$PWD/repo-build" -name 'libkv_client.so*' | head -1)
+          echo "kv client library: $lib"
+          cmake -S kv_semantics/tests/simulator -B sim-build \
+            -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_ADAPTER=ON \
+            -DKV_DATAPLANE_KV_CLIENT_LIB="$lib"
+          cmake --build sim-build -j4
+
+      - name: Run the data-plane tests
+        run: |
+          libs=$(find "$PWD/repo-build" -name '*.so*' -printf '%h\n' | sort -u | tr '\n' ':')
+          export LD_LIBRARY_PATH="${libs}${LD_LIBRARY_PATH:-}"
+          ctest --test-dir sim-build -L io-dataplane --no-tests=error --output-on-failure

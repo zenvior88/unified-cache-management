@@ -29,7 +29,7 @@
 #include <iostream>
 #include <unistd.h>
 
-namespace ucm::kv::simulator {
+namespace sim {
 
 std::string KVNetworkFault::RunNft(const std::string& command) const
 {
@@ -96,4 +96,4 @@ KVNetworkFault::~KVNetworkFault()
     }
 }
 
-}  // namespace ucm::kv::simulator
+}  // namespace sim

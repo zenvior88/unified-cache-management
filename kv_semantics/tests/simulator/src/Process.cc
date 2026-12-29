@@ -38,7 +38,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace ucm::kv::simulator::detail {
+namespace sim::detail {
 fs::path resources() { return fs::read_symlink("/proc/self/exe").parent_path(); }
 using namespace std::chrono;
 using Clock = steady_clock;
@@ -205,4 +205,4 @@ Json Process::call(const Json& request, double seconds)
     return response.at("result");
 }
 
-}  // namespace ucm::kv::simulator::detail
+}  // namespace sim::detail

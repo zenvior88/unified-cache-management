@@ -1,0 +1,131 @@
+# Testing the KV storage device
+
+`MemoryIoBackend` is the device implementation in both modes. Fast tests call it
+in process. For isolation and restart tests, `kv-memory-io-backend-worker` runs
+one backend per node, **not one per namespace**. The store indexes data by node,
+namespace and key. A restart loses the contents of that node only.
+
+## Choose a test entry point
+
+| What to verify | Start here |
+| --- | --- |
+| Device semantics, isolation, error codes and fault injection | [io_backend_test.cc](../tests/io_backend_test.cc) |
+| Request, completion and socket frame layout | [io_wire_test.cc](../tests/io_wire_test.cc) |
+| Compatibility with production protocol bytes | [io_contract_test.cc](../tests/io_contract_test.cc) |
+| Node lifecycle, concurrent writes and behavior over sockets | [io_node_dataplane_test.cc](../tests/io_node_dataplane_test.cc) |
+| Production client with the in-process backend | [io_namespace_test.cc](../tests/io_namespace_test.cc) |
+| Production client across the process boundary | [io_namespace_process_test.cc](../tests/io_namespace_process_test.cc) |
+| Ceph view-driven client and same-client refresh | [agent_dataplane_test.cc](../agent/agent_dataplane_test.cc) |
+
+Prefer a backend test for new device behavior. Add a socket case only if the
+process boundary changes what can go wrong. The namespace process suites use
+an explicit test endpoint list and a static client view. Use
+`agent_dataplane_test.cc` when testing view refresh or Ceph-to-client behavior.
+
+## Device configuration and IO are separate
+
+```text
+Test setup  -> KVDataPlane   -> JSON control socket -> WorkerControl
+                                                          |
+                                                    MemoryIoBackend
+                                                          |
+KvClient -> SocketTransProvider  --+-> data socket -> worker
+Raw protocol test -> DataChannel -+
+```
+
+`KVDataPlane` owns the device process and sends control commands to
+`WorkerControl` inside it. Neither implements client routing.
+
+For the [overall architecture](architecture.md), distinguish the management
+observer from the production IO client. In a standalone test, start the device
+without an Agent and declare the **whole** serving set. `DataEndpoint()`
+supplies the ID, IP and fixed data port (control port + 10).
+
+```cpp
+node.DataPlane().Start();
+node.Serve({"images", "videos"});
+auto client = tests::OpenOfflineSocketClient({node.DataEndpoint()});
+tests::ClientIo ops(*client);
+
+const auto key = "photo";
+const auto value = io::MakeValue(io::MakeKey(1), 512);
+ASSERT_TRUE(ops.Put("images", key, value).ok());
+io::Bytes loaded;
+ASSERT_TRUE(ops.Get("images", key, 512, loaded).ok());
+EXPECT_EQ(loaded, value);
+EXPECT_EQ(node.EntryCount(), 1u);
+```
+
+`Serve` replaces the set; calling it twice with one name each leaves only the
+second name. The node records requests to unserved namespaces as violations.
+A namespace is a logical space in the pool, not a client or buffer owner.
+`KVNode::DataEndpoint()` describes a node endpoint; it never changes what a
+device serves. `EntryCount()`
+counts stored keys across namespaces, not requests.
+
+In live Ceph tests, use `tests::OpenCephClient(config)` instead. Configure the
+M800 provider and Client Agent from the isolated MON, then pass the same client
+to `tests::ClientIo`. The client reads its namespace snapshots and endpoints
+from Ceph and refreshes them itself. Do not populate its routing view from a
+expected member list. `Init` still takes transport settings keyed by OSD ID;
+the integration test queries the OSD IDs from MON without supplying endpoints.
+
+For socket tests, `DeviceIoTest` starts one node serving `images` without a
+live Agent or MON. Its `device` is a `KVNode` with just the data plane started;
+`channel` sends requests to that device, without simulating client routing.
+
+```cpp
+device.SetBusy(true);
+const auto reply = channel.Store(1, kImages, key, value);
+ASSERT_TRUE(reply.has_value());
+EXPECT_EQ(tests::Completion(*reply, io::Opcode::kStore).status, io::kStatusResourceBusy);
+EXPECT_EQ(device.EntryCount(), 0u);
+```
+
+Use `channel.Store` and `channel.Retrieve` for ordinary requests. Reserve
+`channel.Exchange(frame)` for tests that modify wire fields directly.
+[io_frames.h](../tests/io_frames.h) contains only test helpers. An `IoFrame`
+carries the SQE, memory segments and payload because a worker cannot dereference
+addresses in another process. The production client uses `SocketTransProvider` for this transport.
+
+## Failure boundaries
+
+| Operation | Agent | Device |
+| --- | --- | --- |
+| First `KVNode::Start()` | Starts | Starts when available |
+| `KVNode::Stop()` / `Restart()` | Stops / restarts | Stops / restarts, data lost |
+| `Kill()`, `RestartAgent()`, `Suspend()`, `Resume()` on the node | Affected | Unchanged, data kept |
+| `DataPlane().Crash()` / `Restart()` | Unchanged | Process lost / restarted empty |
+| Remove node or stop cluster | Stops | Stops |
+
+`KVDataPlane` replays the last `Serve` declaration after restart, not the data
+or injected faults. An Agent outage alone does not change the declaration;
+a client with a cached view can still reach the device.
+
+## Concurrency and diagnostics
+
+- `tests::ClientIo` borrows a production client and reuses registered slots.
+  Do not share a slot across in-flight requests. Destroy the helper before the
+  client. Separate clients can share the same device endpoints and use
+different namespace requests.
+- The worker accepts multiple connections but serializes device requests and
+  control commands on one node. An injected delay can also delay `Status()`.
+  Keep it below the control timeout unless testing process failure.
+- In process, `MemoryIoBackend` protects its state, but direct `IoStore` reads
+  require quiescent IO. In a worker, use `Requests(since, limit)` and
+  `Violations(since, limit)`. Each reply must fit in one control packet. Page
+  large journals using the last returned sequence as the next exclusive cursor.
+
+## Run the standalone suites
+
+From the repository root on Linux with CMake, GoogleTest and nlohmann_json:
+
+```sh
+cmake -S kv_semantics/tests/simulator -B build/kv-simulator \
+  -DBUILD_TESTING=ON -DKV_DATAPLANE_STUB=ON
+cmake --build build/kv-simulator
+ctest --test-dir build/kv-simulator -L io-stub --output-on-failure
+```
+
+The production-client suites additionally require the adapter and KV client
+library; see the [build flags](../README.md#data-plane).

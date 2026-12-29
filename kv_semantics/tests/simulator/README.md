@@ -1,17 +1,54 @@
 # KV Cluster Simulator
 
+[架构总图与分层审查（Mermaid）](docs/architecture.md) · [Device test guide](docs/data-plane-node-process.md)
+
 The Linux C++17 test library runs one Agent per process. Each node gets
 a unique loopback IP and a stable integer ID. The client observer runs
 in a separate process. Tests use the public Agent ABI to change resources
 and read the resulting views from the Client Agent. Groups describe the requested topology. Tests read live membership from MON
-and the Client Agent. The simulator does not implement KV I/O.
+and the Client Agent.
+
+## Data plane
+
+The simulator models the storage device, not the KV client. A pool combines
+storage from several nodes. A namespace is a logical space within the pool.
+The test owns a production `kv::KvClient`; it is not bound to a namespace.
+A client may serve requests for several namespaces. With a live isolated MON,
+`tests::OpenCephClient(config)` configures the production M800 view to read
+members and endpoints through the Client Agent from Ceph. The test observes the
+client's published snapshots; it does not build the routing view itself.
+
+Offline tests use `tests::OpenOfflineSocketClient(nodes)` or
+`tests::OpenOfflineMemoryClient(nodes, storage)`. Those helpers accept an
+explicit list of test device endpoints and do not exercise Ceph or view
+refresh. A namespace is a logical space in the pool; the simulator has no namespace
+wrapper that owns a client or buffers. Ceph is not on the IO path.
+
+`MemoryIoBackend` implements the device. Fast tests run it in process;
+node tests run one copy per node, shared by the namespaces that node serves.
+Use `node.SetBusy(true)`, `node.Requests()` and `node.EntryCount()` for
+faults and diagnostics. `node.DataPlane().Restart()` restarts only the storage
+process. Only low-level protocol tests need to construct frames by hand.
+
+See [device setup, failure semantics and test selection](docs/data-plane-node-process.md).
+
+Build it with `-DKV_DATAPLANE_STUB=ON` (core unit tests and the protocol
+contract test, label `io-stub`) and with `-DKV_DATAPLANE_STUB=ON
+-DKV_DATAPLANE_ADAPTER=ON -DKV_DATAPLANE_KV_CLIENT_LIB=<libkv_client.so>`
+(offline client tests, label `io-dataplane`).
+
+Real Ceph view-driven IO tests need the Ceph tools, an isolated MON and the
+Agent library. Configure with `-DKV_AGENT_LIBRARY=<libkv_agent.so>`; the
+`agent_dataplane_test` target then runs the same real MON setup as the Agent
+control-plane suite. Its client is created with the production M800 provider,
+not with a static list of serving nodes.
 
 ## Use in a live test
 
 ```cpp
 #include "KVCluster.h"
 
-using namespace ucm::kv::simulator;
+using namespace sim;
 
 void example(const std::filesystem::path& library)
 {

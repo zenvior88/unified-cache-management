@@ -31,7 +31,7 @@
 #include "detail/CephAdminAdapter.h"
 #include "detail/Process.h"
 
-namespace ucm::kv::simulator {
+namespace sim {
 namespace {
 uint32_t ParseLoopbackAddress(const std::string& ip)
 {
@@ -104,7 +104,7 @@ void KVCluster::RemoveNode(int id)
 void KVCluster::PrepareNodes()
 {
     for (auto& [id, node] : nodes)
-        if (!node->IsRunning()) node->StartWorker(false);
+        if (!node->IsRunning()) node->StartNode(false);
 }
 
 void KVCluster::Start()
@@ -130,7 +130,7 @@ void KVCluster::Stop()
 detail::Process& KVCluster::Manager() const
 {
     for (auto& [id, node] : nodes)
-        if (node->IsRunning()) return node->Worker();
+        if (node->IsRunning()) return node->Agent();
     throw std::logic_error("No running Agent");
 }
 namespace {
@@ -236,4 +236,4 @@ void KVGroup::DeletePool(std::string_view pool_name)
     for (int id : node_ids) cluster.RemoveNode(id);
 }
 
-}  // namespace ucm::kv::simulator
+}  // namespace sim

@@ -26,7 +26,7 @@
 #include <cstdlib>
 #include "detail/Process.h"
 
-namespace ucm::kv::simulator::detail {
+namespace sim::detail {
 namespace {
 std::string required(const char* name)
 {
@@ -95,4 +95,4 @@ std::vector<OsdStatus> CephAdminAdapter::GetOsdStatus() const
     return result;
 }
 
-}  // namespace ucm::kv::simulator::detail
+}  // namespace sim::detail

@@ -36,7 +36,7 @@
 #include <string>
 #include <vector>
 
-namespace ucm::kv::simulator {
+namespace sim {
 
 // One instance per isolated cluster. Configure and reset only between batches.
 class SyncPoint {
@@ -164,4 +164,4 @@ void ParallelFor(const std::vector<int>& ids, SyncPoint& sync, Function action)
     if (failure) std::rethrow_exception(failure);
 }
 
-}  // namespace ucm::kv::simulator
+}  // namespace sim

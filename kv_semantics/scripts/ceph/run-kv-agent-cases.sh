@@ -31,7 +31,7 @@ case "$filter" in
     --gtest_filter=AgentNetworkTest.*)
         command -v nft >/dev/null || { echo "Network tests require nft and NET_ADMIN" >&2; exit 1; }
         ;;
-    --gtest_filter=AgentControlPlaneTest.*|--gtest_filter=AgentRecoveryTest.*|--gtest_filter=AgentConcurrencyTest.*) ;;
+    --gtest_filter=AgentControlPlaneTest.*|--gtest_filter=AgentRecoveryTest.*|--gtest_filter=AgentConcurrencyTest.*|--gtest_filter=AgentDataPlaneTest.*) ;;
     *) echo "Invalid test filter: $filter" >&2; exit 2 ;;
 esac
 

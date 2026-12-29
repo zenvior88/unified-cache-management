@@ -95,7 +95,12 @@ jobs:
         extra_args: --all-files --hook-stage manual
 
   cpp_gtest:
-    if: ${{ inputs.run_checks }}
+    # A test push can skip the slow unit-test build with [skip-cpp-gtest] in the
+    # commit message or the pull request title.
+    if: >-
+      inputs.run_checks &&
+      !contains(github.event.head_commit.message, '[skip-cpp-gtest]') &&
+      !contains(github.event.pull_request.title, '[skip-cpp-gtest]')
     runs-on: ubuntu-latest
     env:
       BUILD_TYPE: Debug
@@ -134,7 +139,10 @@ jobs:
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target kv_transport -j
 
   cpp_v2_gtest:
-    if: ${{ inputs.run_checks }}
+    if: >-
+      inputs.run_checks &&
+      !contains(github.event.head_commit.message, '[skip-cpp-gtest]') &&
+      !contains(github.event.pull_request.title, '[skip-cpp-gtest]')
     runs-on: ubuntu-latest
     env:
       BUILD_TYPE: Debug

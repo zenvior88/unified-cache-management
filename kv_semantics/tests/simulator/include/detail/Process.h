@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-namespace ucm::kv::simulator::detail {
+namespace sim::detail {
 
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
@@ -67,4 +67,4 @@ private:
 void sendPacket(int fd, const Json& value);
 Json receivePacket(int fd, double seconds);
 
-}  // namespace ucm::kv::simulator::detail
+}  // namespace sim::detail

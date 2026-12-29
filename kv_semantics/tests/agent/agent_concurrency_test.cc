@@ -37,12 +37,11 @@
 #include "agent_control_plane_fixture.h"
 #include "detail/SyncStage.h"
 
-using namespace ucm::kv::simulator;
+using namespace sim;
 
 namespace {
 
 using agent_test::AgentControlPlaneTest;
-namespace stage = detail::stage;
 using Edges = std::vector<std::pair<SyncPoint::Point, SyncPoint::Point>>;
 
 // One group of a full rotation: the two members that leave and the two that join.
@@ -128,18 +127,18 @@ protected:
         };
         for (const auto& group : rotation.groups) {
             for (int leaving : group.leaving) {
-                require({Sibling(group.leaving, leaving), stage::RemoveAfterCrushRemove},
-                        {leaving, stage::RemoveBeforeCheckRootEmpty});
+                require({Sibling(group.leaving, leaving), detail::stage::RemoveAfterCrushRemove},
+                        {leaving, detail::stage::RemoveBeforeCheckRootEmpty});
                 for (int joining : group.joining) {
-                    require({leaving, stage::RemoveAfterCheckRootEmpty},
-                            {joining, stage::AddBegin});
-                    require({joining, stage::AddEnd},
-                            {leaving, stage::RemoveBeforeDeleteNamespaces});
+                    require({leaving, detail::stage::RemoveAfterCheckRootEmpty},
+                            {joining, detail::stage::AddBegin});
+                    require({joining, detail::stage::AddEnd},
+                            {leaving, detail::stage::RemoveBeforeDeleteNamespaces});
                 }
             }
         }
         cluster->sync.LoadDependency(edges);
-        cluster->sync.SetCallBack({SyncPoint::AnyNode, stage::RemoveAfterCheckRootEmpty},
+        cluster->sync.SetCallBack({SyncPoint::AnyNode, detail::stage::RemoveAfterCheckRootEmpty},
                                   [](const SyncPoint::Point& point, std::optional<bool> empty) {
                                       if (!empty.value_or(false))
                                           throw std::runtime_error("Expected empty root at node " +
@@ -222,19 +221,19 @@ TEST_F(AgentConcurrencyTest, JoinAfterLastMemberObservedEmpty)
     const auto original = admin->GetPoolNames();
     ASSERT_FALSE(original.empty());
     auto& sync = cluster->sync;
-    sync.SetCallBack({0, stage::RemoveAfterCheckRootEmpty},
+    sync.SetCallBack({0, detail::stage::RemoveAfterCheckRootEmpty},
                      [](const SyncPoint::Point&, std::optional<bool> empty) {
                          if (!empty.value_or(false))
                              throw std::runtime_error("Expected empty root");
                      });
-    sync.SetCallBack({0, stage::RemoveBeforeDeleteNamespaces},
+    sync.SetCallBack({0, detail::stage::RemoveBeforeDeleteNamespaces},
                      [&](const SyncPoint::Point&, std::optional<bool>) {
                          std::cerr << "Join completed after empty check. MON pools before cleanup: "
                                    << detail::Json(admin->GetPoolNames()).dump() << '\n';
                      });
     sync.LoadDependency({
-        {{0, stage::RemoveAfterCheckRootEmpty}, {1, stage::AddBegin}                    },
-        {{1, stage::AddEnd},                    {0, stage::RemoveBeforeDeleteNamespaces}},
+        {{0, detail::stage::RemoveAfterCheckRootEmpty}, {1, detail::stage::AddBegin}                    },
+        {{1, detail::stage::AddEnd},                    {0, detail::stage::RemoveBeforeDeleteNamespaces}},
     });
     ParallelFor({0, 1}, sync, [&](int id) {
         if (id == 0)
@@ -256,10 +255,14 @@ TEST_F(AgentConcurrencyTest, ConcurrentLastMembersLeave)
     ExpectView("images", {0, 1});
     auto& sync = cluster->sync;
     sync.LoadDependency({
-        {{0, stage::RemoveAfterCrushRemove},    {1, stage::RemoveBeforeCheckRootEmpty}  },
-        {{1, stage::RemoveAfterCrushRemove},    {0, stage::RemoveBeforeCheckRootEmpty}  },
-        {{0, stage::RemoveAfterCheckRootEmpty}, {1, stage::RemoveBeforeDeleteNamespaces}},
-        {{1, stage::RemoveAfterCheckRootEmpty}, {0, stage::RemoveBeforeDeleteNamespaces}},
+        {{0, detail::stage::RemoveAfterCrushRemove},
+         {1, detail::stage::RemoveBeforeCheckRootEmpty}  },
+        {{1, detail::stage::RemoveAfterCrushRemove},
+         {0, detail::stage::RemoveBeforeCheckRootEmpty}  },
+        {{0, detail::stage::RemoveAfterCheckRootEmpty},
+         {1, detail::stage::RemoveBeforeDeleteNamespaces}},
+        {{1, detail::stage::RemoveAfterCheckRootEmpty},
+         {0, detail::stage::RemoveBeforeDeleteNamespaces}},
     });
     ParallelFor(cluster->NodeIds(), sync,
                 [&](int id) { cluster->GetNode(id).RemoveFromCluster(); });
@@ -288,13 +291,13 @@ TEST_F(AgentConcurrencyTest, ConcurrentIndependentGroupCleanup)
     ASSERT_FALSE(original.empty());
     auto& sync = cluster->sync;
     sync.LoadDependency({
-        {{0, stage::RemoveAfterCrushRemove}, {2, stage::AddBegin}                  },
-        {{0, stage::RemoveAfterCrushRemove}, {4, stage::AddBegin}                  },
-        {{2, stage::AddEnd},                 {0, stage::RemoveBeforeCheckRootEmpty}},
-        {{4, stage::AddEnd},                 {0, stage::RemoveBeforeCheckRootEmpty}},
+        {{0, detail::stage::RemoveAfterCrushRemove}, {2, detail::stage::AddBegin}                  },
+        {{0, detail::stage::RemoveAfterCrushRemove}, {4, detail::stage::AddBegin}                  },
+        {{2, detail::stage::AddEnd},                 {0, detail::stage::RemoveBeforeCheckRootEmpty}},
+        {{4, detail::stage::AddEnd},                 {0, detail::stage::RemoveBeforeCheckRootEmpty}},
     });
-    sync.SetCallBack({0, stage::RemoveBeforeCheckRootEmpty}, [&](const SyncPoint::Point&,
-                                                                 std::optional<bool>) {
+    sync.SetCallBack({0, detail::stage::RemoveBeforeCheckRootEmpty}, [&](const SyncPoint::Point&,
+                                                                         std::optional<bool>) {
         const auto current = admin->GetPoolNames();
         for (const auto& name : original)
             EXPECT_NE(std::find(current.begin(), current.end(), name), current.end())
