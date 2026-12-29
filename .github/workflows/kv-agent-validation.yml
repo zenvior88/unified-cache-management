@@ -12,12 +12,6 @@ on:
         description: Run the concurrency probes after the ordinary suites
         type: boolean
         default: false
-      dataplane:
-        description: >-
-          Compile the data-plane agent test as well. It needs the adapter build
-          and is not part of the ordinary simulator build.
-        type: boolean
-        default: false
       repeats:
         description: >-
           Iterations per concurrency case on a fresh MON. Only the cases with a
@@ -118,7 +112,6 @@ jobs:
             "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
 
       - name: Compile the data-plane agent test
-        if: inputs.dataplane == true
         run: |
           docker run --rm --network none \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
