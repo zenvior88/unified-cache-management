@@ -201,6 +201,34 @@ if(BUILD_TESTING)
                 ENVIRONMENT "KV_AGENT_LIBRARY=${KV_AGENT_LIBRARY}"
                 LABELS "agent;dataplane;slow" RESOURCE_LOCK kv_mon TIMEOUT 900
                 FAIL_REGULAR_EXPRESSION "Running 0 tests")
+        else()
+            # Without the adapter nothing compiles this translation unit, so its
+            # includes and the client factory names go unchecked. It needs the
+            # adapter headers, not the prebuilt client library, so compiling it
+            # as an object library keeps it in the ordinary build.
+            add_library(agent_dataplane_compile OBJECT ../agent/agent_dataplane_test.cc)
+            target_include_directories(agent_dataplane_compile PRIVATE
+                include
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ../agent
+                ${KV_SEMANTICS_ROOT}/include
+                ${KV_SEMANTICS_ROOT}/metrics/include
+                ${KV_SEMANTICS_ROOT}/kv_test/include
+                ${KV_SEMANTICS_ROOT}/src
+                ${KV_SEMANTICS_ROOT}/src/client
+                ${KV_SEMANTICS_ROOT}/src/client/task
+                ${KV_SEMANTICS_ROOT}/src/client/utils
+                ${KV_SEMANTICS_ROOT}/src/client/view
+                ${KV_SEMANTICS_ROOT}/src/common
+                ${KV_SEMANTICS_ROOT}/src/common/ds
+                ${KV_SEMANTICS_ROOT}/src/common/logger
+                ${KV_SEMANTICS_ROOT}/src/common/runtime
+                ${KV_SEMANTICS_ROOT}/src/common/utils
+                ${KV_SEMANTICS_ROOT}/src/common/third_party/xxhash
+                ${KV_SEMANTICS_ROOT}/src/trans
+                ${KV_SEMANTICS_ROOT}/src/trans/utils
+                ${KV_SEMANTICS_ROOT}/src/trans_provider)
+            target_link_libraries(agent_dataplane_compile PRIVATE GTest::Main kv_process)
         endif()
 
         # CTest invokes the launcher with one exact GTest filter and one fresh MON.
