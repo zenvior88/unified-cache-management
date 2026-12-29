@@ -14,12 +14,12 @@ The simulator models the storage device, not the KV client. A pool combines
 storage from several nodes. A namespace is a logical space within the pool.
 The test owns a production `kv::KvClient`; it is not bound to a namespace.
 A client may serve requests for several namespaces. With a live isolated MON,
-`tests::OpenCephClient(config)` configures the production M800 view to read
+`tests::CreateCephClient(config)` configures the production M800 view to read
 members and endpoints through the Client Agent from Ceph. The test observes the
 client's published snapshots; it does not build the routing view itself.
 
-Offline tests use `tests::OpenOfflineSocketClient(nodes)` or
-`tests::OpenOfflineMemoryClient(nodes, storage)`. Those helpers accept an
+Offline tests use `tests::CreateNodeProcessClient(nodes)` or
+`tests::CreateInProcessClient(nodes, storage)`. Those helpers accept an
 explicit list of test device endpoints and do not exercise Ceph or view
 refresh. A namespace is a logical space in the pool; the simulator has no namespace
 wrapper that owns a client or buffers. Ceph is not on the IO path.

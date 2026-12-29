@@ -53,8 +53,8 @@ kv::Status SocketProvider(const kv::TransportConfig& transport,
     return kv::Status::OK();
 }
 
-std::unique_ptr<kv::KvClient> OpenClient(const kv::KvClientConfig& config,
-                                         kv::TransProviderFactory factory)
+std::unique_ptr<kv::KvClient> CreateClient(const kv::KvClientConfig& config,
+                                           kv::TransProviderFactory factory)
 {
     auto client = kv::CreateKvClient({}, std::move(factory));
     if (!client) { throw std::runtime_error("client creation failed"); }
@@ -63,7 +63,7 @@ std::unique_ptr<kv::KvClient> OpenClient(const kv::KvClientConfig& config,
     return client;
 }
 
-kv::KvClientConfig OfflineConfig(const EndpointList& nodes)
+kv::KvClientConfig EndpointConfig(const EndpointList& nodes)
 {
     if (nodes.empty()) { throw std::invalid_argument("no serving nodes"); }
     kv::KvClientConfig config;
@@ -78,27 +78,27 @@ kv::KvClientConfig OfflineConfig(const EndpointList& nodes)
 }
 }  // namespace
 
-std::unique_ptr<kv::KvClient> OpenCephClient(const kv::KvClientConfig& config)
+std::unique_ptr<kv::KvClient> CreateCephClient(const kv::KvClientConfig& config)
 {
     if (config.attrs.at("view.provider") != "m800") {
         throw std::invalid_argument("live IO requires the M800 view provider");
     }
-    return OpenClient(config, SocketProvider);
+    return CreateClient(config, SocketProvider);
 }
 
-std::unique_ptr<kv::KvClient> OpenOfflineSocketClient(const EndpointList& nodes,
+std::unique_ptr<kv::KvClient> CreateNodeProcessClient(const EndpointList& nodes,
                                                       kv::InferenceEngine engine)
 {
-    auto config = OfflineConfig(nodes);
+    auto config = EndpointConfig(nodes);
     config.keyResolution.engine = engine;
-    return OpenClient(config, SocketProvider);
+    return CreateClient(config, SocketProvider);
 }
 
-std::unique_ptr<kv::KvClient> OpenOfflineMemoryClient(const EndpointList& nodes,
-                                                      io::BackendPtr storage)
+std::unique_ptr<kv::KvClient> CreateInProcessClient(const EndpointList& nodes,
+                                                    io::BackendPtr storage)
 {
-    return OpenClient(
-        OfflineConfig(nodes),
+    return CreateClient(
+        EndpointConfig(nodes),
         [storage](const kv::TransportConfig&, std::shared_ptr<kv::TransProvider>& provider) {
             provider = std::make_shared<adapter::StubTransProvider>(storage);
             return kv::Status::OK();

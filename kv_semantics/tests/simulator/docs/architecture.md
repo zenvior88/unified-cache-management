@@ -142,7 +142,7 @@ flowchart TB
     classDef node fill:#e2f6ef,stroke:#238678,color:#11594d
 ```
 
-- **生命周期**：`OpenCephClient(config)` 返回 `unique_ptr<kv::KvClient>`。`ClientIo` 借用 `KvClient&`，不持有 ns，不替代路由、重试或任务调度。
+- **生命周期**：`CreateCephClient(config)` 返回 `unique_ptr<kv::KvClient>`。`ClientIo` 借用 `KvClient&`，不持有 ns，不替代路由、重试或任务调度。
 - **请求决定目标**：字符串 Key 使用 `IoOptions.kvns` 及引擎解析规则。二进制 Key 使用初始化配置的固定 ID，不能只靠更改 `IoOptions` 切换 ns。
 
 源码：`include/KVNode.h` · `../agent/agent_dataplane_test.cc` · `tests/client_io.h` · `tests/io_namespace_process_test.cc`

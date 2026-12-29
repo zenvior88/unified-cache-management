@@ -69,7 +69,7 @@ protected:
 TEST_F(NamespaceProcessTest, RoundTripThroughAServingNodeProcess)
 {
     auto& node = AddNode({"images"});
-    auto client = tests::OpenOfflineSocketClient({node.DataEndpoint()});
+    auto client = tests::CreateNodeProcessClient({node.DataEndpoint()});
     tests::ClientIo buffers(*client);
     const io::Bytes value(kValueSize, 42);
     kv::IoOptions options;
@@ -94,14 +94,14 @@ TEST_F(NamespaceProcessTest, CrashedNodeProcessLosesItsData)
     auto& node = AddNode({"images"});
     const io::Bytes value(kValueSize, 2);
     {
-        auto client = tests::OpenOfflineSocketClient({node.DataEndpoint()});
+        auto client = tests::CreateNodeProcessClient({node.DataEndpoint()});
         tests::ClientIo ops(*client);
         ASSERT_TRUE(ops.Put("images", "photo", value).ok());
         EXPECT_EQ(node.EntryCount(), 1u);
     }
     node.DataPlane().Restart();
     EXPECT_EQ(node.EntryCount(), 0u);
-    auto fresh = tests::OpenOfflineSocketClient({node.DataEndpoint()});
+    auto fresh = tests::CreateNodeProcessClient({node.DataEndpoint()});
     tests::ClientIo recovered(*fresh);
     io::Bytes loaded;
     const auto read = recovered.Get("images", "photo", kValueSize, loaded);
@@ -113,7 +113,7 @@ TEST_F(NamespaceProcessTest, CrashedNodeProcessLosesItsData)
 TEST_F(NamespaceProcessTest, NamespaceIsolationHoldsAtTheProcessBoundary)
 {
     auto& node = AddNode({"images"});
-    auto client = tests::OpenOfflineSocketClient({node.DataEndpoint()});
+    auto client = tests::CreateNodeProcessClient({node.DataEndpoint()});
     tests::ClientIo ops(*client);
     const io::Bytes image(kValueSize, 5);
     const io::Bytes video(kValueSize, 6);
@@ -135,7 +135,7 @@ TEST_F(NamespaceProcessTest, OneBatchRoutesKeysToSeveralNodes)
 {
     auto& first = AddNode({"images"});
     auto& second = AddNode({"images"});
-    auto client = tests::OpenOfflineSocketClient({first.DataEndpoint(), second.DataEndpoint()});
+    auto client = tests::CreateNodeProcessClient({first.DataEndpoint(), second.DataEndpoint()});
     tests::ClientIo ops(*client);
     const tests::StringKeys keys{"a", "b", "c", "d", "e", "f", "g", "h"};
     tests::ValueList values;
@@ -153,7 +153,7 @@ TEST_F(NamespaceProcessTest, OneBatchSeparatesEngineGroupsOnTheSameNode)
 {
     auto& node = AddNode({"images_group0", "images_group1"});
     auto client =
-        tests::OpenOfflineSocketClient({node.DataEndpoint()}, kv::InferenceEngine::VLLM_ASCEND);
+        tests::CreateNodeProcessClient({node.DataEndpoint()}, kv::InferenceEngine::VLLM_ASCEND);
     tests::ClientIo ops(*client);
     // The production resolver strips the group tag from the key identity and
     // appends it to the request namespace. Submit once, without test-side splitting.

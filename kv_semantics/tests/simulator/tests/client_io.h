@@ -35,15 +35,18 @@
 
 namespace sim::tests {
 
-// Transport settings are not a view. The live M800 client supplies the addresses
-// from Ceph; only offline tests below use a static list of device endpoints.
+// The three ways a test gets a production client, named after what the client
+// talks to. Transport settings are not a view: the live M800 client takes its
+// addresses from Ceph, the other two take a static list of device endpoints.
 kv::TransportConfig DeviceTransport(kv::NodeId id);
-std::unique_ptr<kv::KvClient> OpenCephClient(const kv::KvClientConfig& config);
-
-std::unique_ptr<kv::KvClient> OpenOfflineSocketClient(
+// The live path: the config carries the addresses the M800 view supplied.
+std::unique_ptr<kv::KvClient> CreateCephClient(const kv::KvClientConfig& config);
+// The data-plane process of every node in the list, over the socket transport.
+std::unique_ptr<kv::KvClient> CreateNodeProcessClient(
     const EndpointList& nodes, kv::InferenceEngine engine = kv::InferenceEngine::GENERIC);
-std::unique_ptr<kv::KvClient> OpenOfflineMemoryClient(const EndpointList& nodes,
-                                                      io::BackendPtr storage);
+// The in-process device, through the stub provider.
+std::unique_ptr<kv::KvClient> CreateInProcessClient(const EndpointList& nodes,
+                                                    io::BackendPtr storage);
 
 using StringKeys = std::vector<std::string>;
 using ValueList = std::vector<io::Bytes>;

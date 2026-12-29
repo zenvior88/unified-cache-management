@@ -12,6 +12,12 @@ on:
         description: Run the concurrency probes after the ordinary suites
         type: boolean
         default: false
+      dataplane:
+        description: >-
+          Compile the data-plane agent test as well. It needs the adapter build
+          and is not part of the ordinary simulator build.
+        type: boolean
+        default: false
       repeats:
         description: >-
           Iterations per concurrency case on a fresh MON. Only the cases with a
@@ -110,6 +116,34 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
             -v "$RUNNER_TEMP/kv-build:/build" \
             "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+
+      - name: Compile the data-plane agent test
+        if: inputs.dataplane == true
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            "$IMAGE" bash -ec '
+              g++ -std=c++17 -c -o /dev/null kv_semantics/tests/agent/agent_dataplane_test.cc \
+                -Ikv_semantics/tests/simulator/include \
+                -Ikv_semantics/tests/simulator \
+                -Ikv_semantics/tests/agent \
+                -Ikv_semantics/include \
+                -Ikv_semantics/metrics/include \
+                -Ikv_semantics/kv_test/include \
+                -Ikv_semantics/src \
+                -Ikv_semantics/src/client \
+                -Ikv_semantics/src/client/task \
+                -Ikv_semantics/src/client/utils \
+                -Ikv_semantics/src/client/view \
+                -Ikv_semantics/src/common \
+                -Ikv_semantics/src/common/ds \
+                -Ikv_semantics/src/common/logger \
+                -Ikv_semantics/src/common/runtime \
+                -Ikv_semantics/src/common/utils \
+                -Ikv_semantics/src/common/third_party/xxhash \
+                -Ikv_semantics/src/trans \
+                -Ikv_semantics/src/trans/utils \
+                -Ikv_semantics/src/trans_provider'
 
       - name: Run simulator unit tests
         run: |
