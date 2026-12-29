@@ -29,27 +29,9 @@
 #include <map>
 #include <tuple>
 #include <vector>
-#include "detail/IoWire.h"
+#include "IoTypes.h"
 
 namespace sim::io {
-
-// One submitted request as the stub observed it.
-struct RequestRecord {
-    std::uint64_t sequence{};
-    std::uint32_t node{};
-    std::uint32_t namespaceId{};
-    Opcode opcode{};
-    std::uint16_t cid{};
-    Key key{};
-    std::uint32_t length{};
-    std::uint16_t status{};
-    // Keys of the request that were present before it ran.
-    std::uint32_t matched{};
-    // Every key the request carried, so batch grouping can be verified.
-    KeyList keys;
-};
-
-using RequestList = std::vector<RequestRecord>;
 
 // Storage of the data-plane stub. Entries are addressed by node, namespace and
 // key, so the same key on another node or in another namespace never collides.

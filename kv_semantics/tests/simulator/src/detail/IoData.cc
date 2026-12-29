@@ -22,7 +22,7 @@
  * SOFTWARE.
  * */
 
-#include "detail/IoData.h"
+#include "IoData.h"
 
 namespace sim::io {
 namespace {

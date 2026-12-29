@@ -22,7 +22,7 @@
  * SOFTWARE.
  * */
 
-#include "detail/IoWire.h"
+#include "IoWire.h"
 #include <cstring>
 #include <stdexcept>
 #include <string>

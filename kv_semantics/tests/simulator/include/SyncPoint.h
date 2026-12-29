@@ -34,6 +34,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sim {
@@ -72,10 +73,10 @@ public:
         changed.notify_all();
     }
 
-    void Process(int id, const std::string& stage, std::optional<bool> empty = {})
+    void Process(int id, std::string_view stage, std::optional<bool> empty = {})
     {
         if (dependencies.empty() && callbacks.empty() && !maxDelay.count()) return;
-        Point point{id, stage};
+        Point point{id, std::string(stage)};
         std::unique_lock lock(mutex);
         auto waitUntil = [&](auto deadline, auto ready) {
             changed.wait_until(lock, deadline, [&] { return cancelled || ready(); });
@@ -93,7 +94,7 @@ public:
                 cancelled = true;
                 changed.notify_all();
                 throw std::runtime_error("Sync timeout at node " + std::to_string(id) + " " +
-                                         stage);
+                                         point.second);
             }
         }
         if (cancelled) throw std::runtime_error("Membership batch cancelled");
@@ -104,7 +105,7 @@ public:
                       [] { return false; });
         }
         auto callback = callbacks.find(point);
-        if (callback == callbacks.end()) callback = callbacks.find({AnyNode, stage});
+        if (callback == callbacks.end()) callback = callbacks.find({AnyNode, point.second});
         if (callback != callbacks.end()) {
             lock.unlock();
             callback->second(point, empty);

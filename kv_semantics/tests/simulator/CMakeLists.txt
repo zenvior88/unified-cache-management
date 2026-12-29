@@ -26,7 +26,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 find_package(Threads REQUIRED)
-find_package(nlohmann_json REQUIRED)
+# The control channel names its JSON keys with std::string_view, which nlohmann
+# only accepts as an object key through a transparent default comparator: that
+# is the std::less<> default of 3.11 and later.
+find_package(nlohmann_json 3.11 REQUIRED)
 
 add_library(kv_process STATIC src/Process.cc)
 target_include_directories(kv_process PUBLIC include)
@@ -39,9 +42,18 @@ function(add_agent_process target source)
 endfunction()
 
 add_agent_process(kv-osd-agent-worker src/OSDAgentWorker.cc)
+add_library(kv_io_stub STATIC
+    src/detail/IoWire.cc
+    src/detail/IoStore.cc
+    src/detail/IoData.cc
+    src/detail/MemoryIoBackend.cc)
+target_include_directories(kv_io_stub PUBLIC include)
+add_library(kv_io_control STATIC src/detail/WorkerControl.cc)
+target_include_directories(kv_io_control PUBLIC include)
+target_link_libraries(kv_io_control PUBLIC kv_io_stub nlohmann_json::nlohmann_json)
 add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/KVDataPlane.cc src/KVNetworkFault.cc src/CephAdminAdapter.cc)
 target_include_directories(kv_cluster_simulator PUBLIC include)
-target_link_libraries(kv_cluster_simulator PRIVATE kv_process)
+target_link_libraries(kv_cluster_simulator PRIVATE kv_process kv_io_control)
 add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
 
 include(CTest)
@@ -70,15 +82,6 @@ if(BUILD_TESTING)
         "Prebuilt libkv_client for the data-plane smoke test")
     set(KV_SEMANTICS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     if(KV_DATAPLANE_STUB)
-        # Self-contained: the core depends on the standard library only, so it
-        # builds without the Agent library and without a Ceph image.
-        add_library(kv_io_stub STATIC
-            src/detail/IoWire.cc
-            src/detail/IoStore.cc
-            src/detail/IoData.cc
-            src/detail/MemoryIoBackend.cc)
-        target_include_directories(kv_io_stub PUBLIC include)
-
         # One io test target: what it is built from, what it links, what has to
         # exist before it, and the ctest labels and timeout it runs with.
         function(add_io_test target)
@@ -128,7 +131,7 @@ if(BUILD_TESTING)
         # starts it and talks to both channels. They live outside the core,
         # because they need POSIX sockets and JSON.
         add_executable(kv-memory-io-backend-worker src/MemoryIoBackendWorker.cc)
-        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_stub kv_process)
+        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_control kv_process)
 
         # The data plane as an execution body of a node: the node identity it
         # shares, its own lifecycle, and the two failure levels.

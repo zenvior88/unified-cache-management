@@ -36,10 +36,10 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "IoData.h"
 #include "KVCluster.h"
 #include "KVDataPlane.h"
 #include "agent_control_plane_fixture.h"
-#include "detail/IoData.h"
 #include "kv_client_impl.h"
 #include "tests/client_io.h"
 

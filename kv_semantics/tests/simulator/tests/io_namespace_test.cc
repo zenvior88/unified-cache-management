@@ -29,7 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "detail/IoData.h"
+#include "IoData.h"
 #include "detail/MemoryIoBackend.h"
 #include "tests/client_io.h"
 

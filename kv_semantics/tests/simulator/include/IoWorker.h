@@ -53,8 +53,8 @@
 
 // The core headers: the wire format with the frames, and the base data with
 // the namespace id.
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
+#include "IoData.h"
+#include "IoWire.h"
 
 namespace sim::detail {
 
@@ -235,7 +235,7 @@ private:
 namespace iocmd {
 
 // Key of the operation name in a control request of the data-plane worker.
-inline constexpr char Op[] = "op";
+inline constexpr std::string_view Op = "op";
 
 // The namespaces the node serves. A request for any other namespace is a
 // violation the device records.
@@ -258,28 +258,28 @@ inline constexpr std::string_view Requests = "requests";
 // The fields a request carries and an answer reports, so the worker, the node
 // and the tests name them once.
 namespace field {
-inline constexpr char Namespaces[] = "namespaces";
-inline constexpr char Busy[] = "busy";
-inline constexpr char Failed[] = "failed";
-inline constexpr char Milliseconds[] = "ms";
-inline constexpr char Drop[] = "drop";
-inline constexpr char Opcode[] = "opcode";
-inline constexpr char Code[] = "code";
-inline constexpr char Policy[] = "policy";
-inline constexpr char Since[] = "since";
-inline constexpr char Limit[] = "limit";
-inline constexpr char Sequence[] = "sequence";
-inline constexpr char Node[] = "node";
-inline constexpr char NamespaceId[] = "namespaceId";
-inline constexpr char Cid[] = "cid";
-inline constexpr char Key[] = "key";
-inline constexpr char Keys[] = "keys";
-inline constexpr char Length[] = "length";
-inline constexpr char Status[] = "status";
-inline constexpr char Matched[] = "matched";
-inline constexpr char Ip[] = "ip";
-inline constexpr char Port[] = "port";
-inline constexpr char Entries[] = "entries";
+inline constexpr std::string_view Namespaces = "namespaces";
+inline constexpr std::string_view Busy = "busy";
+inline constexpr std::string_view Failed = "failed";
+inline constexpr std::string_view Milliseconds = "ms";
+inline constexpr std::string_view Drop = "drop";
+inline constexpr std::string_view Opcode = "opcode";
+inline constexpr std::string_view Code = "code";
+inline constexpr std::string_view Policy = "policy";
+inline constexpr std::string_view Since = "since";
+inline constexpr std::string_view Limit = "limit";
+inline constexpr std::string_view Sequence = "sequence";
+inline constexpr std::string_view Node = "node";
+inline constexpr std::string_view NamespaceId = "namespaceId";
+inline constexpr std::string_view Cid = "cid";
+inline constexpr std::string_view Key = "key";
+inline constexpr std::string_view Keys = "keys";
+inline constexpr std::string_view Length = "length";
+inline constexpr std::string_view Status = "status";
+inline constexpr std::string_view Matched = "matched";
+inline constexpr std::string_view Ip = "ip";
+inline constexpr std::string_view Port = "port";
+inline constexpr std::string_view Entries = "entries";
 }  // namespace field
 
 }  // namespace iocmd

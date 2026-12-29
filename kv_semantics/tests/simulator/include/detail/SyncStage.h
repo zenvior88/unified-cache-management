@@ -29,6 +29,11 @@ namespace sim::detail::stage {
 // Membership call stages used as SyncPoint coordinates. KVNode announces them
 // and tests order them. Both sides must use these names: a misspelled stage
 // silently removes the intended interleaving instead of failing.
+//
+// These stay character arrays on purpose: a test builds a SyncPoint::Point,
+// which is a std::pair<int, std::string>, by writing {node, stage::Name}, and
+// the std::string constructor that takes a std::string_view is explicit, so a
+// string_view constant would turn every one of those into a compile error.
 inline constexpr char AddBegin[] = "AddToCluster:Begin";
 inline constexpr char AddAfterCreateRoot[] = "AddToCluster:AfterCreateRoot";
 inline constexpr char AddAfterCreateNamespaces[] = "AddToCluster:AfterCreateNamespaces";

@@ -26,7 +26,7 @@
 #include <exception>
 #include <string>
 #include <utility>
-#include "detail/IoWire.h"
+#include "IoWire.h"
 
 namespace sim::adapter {
 

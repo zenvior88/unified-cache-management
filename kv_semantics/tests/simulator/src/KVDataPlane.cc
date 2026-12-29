@@ -27,12 +27,30 @@
 #include <stdexcept>
 #include <utility>
 #include "IoBackend.h"
+#include "IoWorker.h"
+#include "detail/Process.h"
 #include "detail/WorkerControl.h"
 
 namespace sim {
 namespace {
 
 constexpr char kWorker[] = "kv-memory-io-backend-worker";
+
+detail::Json Call(detail::Process& worker, double timeout, std::string_view op,
+                  detail::Json fields = detail::Json::object())
+{
+    fields[detail::iocmd::Op] = std::string(op);
+    return worker.call(fields, timeout);
+}
+
+detail::Json Page(detail::Process& worker, double timeout, std::string_view op, std::uint64_t since,
+                  std::uint64_t limit)
+{
+    detail::Json fields;
+    fields[detail::iocmd::field::Since] = since;
+    fields[detail::iocmd::field::Limit] = limit;
+    return Call(worker, timeout, op, std::move(fields));
+}
 
 }  // namespace
 
@@ -103,71 +121,73 @@ void KVDataPlane::Restart()
     Start();
 }
 
-detail::Json KVDataPlane::Command(std::string_view op, detail::Json fields)
-{
-    fields[detail::iocmd::Op] = std::string(op);
-    return Worker().call(fields, config_.requestTimeout);
-}
-
 void KVDataPlane::Serve(const std::vector<std::string>& namespaces)
 {
     served_ = namespaces;
-    Command(detail::iocmd::SetNamespaces, {
-                                              {detail::iocmd::field::Namespaces, served_}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetNamespaces,
+         {
+             {detail::iocmd::field::Namespaces, served_}
     });
 }
 
 void KVDataPlane::SetBusy(bool busy)
 {
-    Command(detail::iocmd::SetBusy, {
-                                        {detail::iocmd::field::Busy, busy}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetBusy,
+         {
+             {detail::iocmd::field::Busy, busy}
     });
 }
 
 void KVDataPlane::SetLinkFailure(bool failed)
 {
-    Command(detail::iocmd::SetLinkFailure, {
-                                               {detail::iocmd::field::Failed, failed}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetLinkFailure,
+         {
+             {detail::iocmd::field::Failed, failed}
     });
 }
 
 void KVDataPlane::SetDelay(int milliseconds)
 {
-    Command(detail::iocmd::SetDelay, {
-                                         {detail::iocmd::field::Milliseconds, milliseconds}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetDelay,
+         {
+             {detail::iocmd::field::Milliseconds, milliseconds}
     });
 }
 
 void KVDataPlane::DropCompletions(bool drop)
 {
-    Command(detail::iocmd::SetDropCompletions, {
-                                                   {detail::iocmd::field::Drop, drop}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetDropCompletions,
+         {
+             {detail::iocmd::field::Drop, drop}
     });
 }
 
 void KVDataPlane::ForceEntryResult(io::Opcode opcode, std::uint8_t code)
 {
-    Command(detail::iocmd::SetForcedEntryResult,
-            {
-                {detail::iocmd::field::Opcode, detail::OpcodeName(opcode)},
-                {detail::iocmd::field::Code,   code                      }
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetForcedEntryResult,
+         {
+             {detail::iocmd::field::Opcode, detail::OpcodeName(opcode)},
+             {detail::iocmd::field::Code,   code                      }
     });
 }
 
-void KVDataPlane::ClearForcedEntryResults() { Command(detail::iocmd::ClearForcedEntryResults); }
+void KVDataPlane::ClearForcedEntryResults()
+{
+    Call(Worker(), config_.requestTimeout, detail::iocmd::ClearForcedEntryResults);
+}
 
 void KVDataPlane::SetMembershipPolicy(io::MembershipPolicy policy)
 {
-    Command(detail::iocmd::SetMembershipPolicy,
-            {
-                {detail::iocmd::field::Policy,
-                 policy == io::MembershipPolicy::kStrict ? "strict" : "permissive"}
+    Call(Worker(), config_.requestTimeout, detail::iocmd::SetMembershipPolicy,
+         {
+             {detail::iocmd::field::Policy,
+              policy == io::MembershipPolicy::kStrict ? "strict" : "permissive"}
     });
 }
 
 KVDataPlane::DeviceStatus KVDataPlane::Status()
 {
-    const auto status = Command(detail::iocmd::Status);
+    const auto status = Call(Worker(), config_.requestTimeout, detail::iocmd::Status);
     DeviceStatus device;
     device.node = status.at(detail::iocmd::field::Node).get<std::uint32_t>();
     device.ip = status.at(detail::iocmd::field::Ip).get<std::string>();
@@ -179,18 +199,11 @@ KVDataPlane::DeviceStatus KVDataPlane::Status()
     return device;
 }
 
-detail::Json KVDataPlane::Page(std::string_view op, std::uint64_t since, std::uint64_t limit)
-{
-    detail::Json fields;
-    fields[detail::iocmd::field::Since] = since;
-    fields[detail::iocmd::field::Limit] = limit;
-    return Command(op, std::move(fields));
-}
-
 std::vector<io::ViolationRecord> KVDataPlane::Violations(std::uint64_t since, std::uint64_t limit)
 {
     std::vector<io::ViolationRecord> records;
-    for (const auto& item : Page(detail::iocmd::Violations, since, limit)) {
+    for (const auto& item :
+         Page(Worker(), config_.requestTimeout, detail::iocmd::Violations, since, limit)) {
         records.push_back(detail::ViolationFromJson(item));
     }
     return records;
@@ -199,7 +212,8 @@ std::vector<io::ViolationRecord> KVDataPlane::Violations(std::uint64_t since, st
 std::vector<io::RequestRecord> KVDataPlane::Requests(std::uint64_t since, std::uint64_t limit)
 {
     std::vector<io::RequestRecord> records;
-    for (const auto& item : Page(detail::iocmd::Requests, since, limit)) {
+    for (const auto& item :
+         Page(Worker(), config_.requestTimeout, detail::iocmd::Requests, since, limit)) {
         records.push_back(detail::RequestFromJson(item));
     }
     return records;

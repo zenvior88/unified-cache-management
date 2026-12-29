@@ -27,59 +27,23 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 #include "IoBackend.h"
+#include "IoTypes.h"
 #include "detail/IoStore.h"
 
 namespace sim::io {
 
-// Completion status that asks the client to read the per key result buffer.
-inline constexpr std::uint16_t kStatusOk = 0;
-inline constexpr std::uint16_t kStatusCheckResultBuffer = 0x732;
-inline constexpr std::uint16_t kStatusInternalError = 0x006;
-inline constexpr std::uint16_t kStatusInvalidField = 0x002;
-inline constexpr std::uint16_t kStatusKeyNotExist = 0x701;
-inline constexpr std::uint16_t kStatusResourceBusy = 0x731;
-
-// How a request for a namespace that the receiving node does not serve is
-// handled.
-enum class MembershipPolicy {
-    // Serve it and record a violation, so a routing mistake shows up as a
-    // failed assertion instead of silently misplaced data.
-    kPermissive,
-    // Refuse it with an error completion and leave the store untouched.
-    kStrict,
-};
-
-// A request that reached a node which does not serve its namespace.
-struct ViolationRecord {
-    std::uint64_t sequence{};
-    std::uint32_t node{};
-    std::uint32_t namespaceId{};
-    Opcode opcode{};
-    std::uint16_t cid{};
-    Key key{};
-};
-
-// The nodes that serve a namespace, and the violations a device recorded.
+// The nodes that serve a namespace.
 using NodeSet = std::set<std::uint32_t>;
-using ViolationList = std::vector<ViolationRecord>;
 
 // Per namespace, the nodes every owner declared and how many owners declared
 // each of them, so one owner never drops a node another one contributes.
 using OwnerCounts = std::map<std::uint32_t, std::map<std::uint32_t, int>>;
-
-// Per key result values. A batch entry reports one of these in four bits.
-inline constexpr std::uint8_t kBatchEntryOk = 0x0;
-inline constexpr std::uint8_t kBatchEntryRetryAdvised = 0x1;
-inline constexpr std::uint8_t kBatchEntryRetryNotAdvised = 0x2;
-inline constexpr std::uint8_t kBatchEntryKeyNotFound = 0x3;
-inline constexpr std::uint8_t kBatchEntryDataNotExist = 0x4;
 
 // In-memory backend for the data-plane stub. It resolves a node from the
 // endpoint of its connection, keeps entries per node and namespace, and can
@@ -170,8 +134,5 @@ private:
     std::chrono::milliseconds delay_{0};
     std::uint64_t sequence_{0};
 };
-
-// A backend shared by several namespaces of one process.
-using BackendPtr = std::shared_ptr<MemoryIoBackend>;
 
 }  // namespace sim::io

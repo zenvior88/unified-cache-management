@@ -32,8 +32,8 @@
 #include <gtest/gtest.h>
 #include <stdexcept>
 #include <vector>
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
+#include "IoData.h"
+#include "IoWire.h"
 #include "key_resolver.h"
 #include "kv_protocol.h"
 

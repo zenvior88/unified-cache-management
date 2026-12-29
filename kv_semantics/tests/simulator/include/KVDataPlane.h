@@ -24,17 +24,19 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-#include "IoWorker.h"
-#include "detail/MemoryIoBackend.h"
-#include "detail/Process.h"
+#include "IoTypes.h"
 
 namespace sim {
+namespace detail {
+class Process;
+}
 
 // The data-plane execution body of a node: one process that owns the KV engine
 // of that node, reachable over a data socket and over a JSON control channel.
@@ -119,8 +121,6 @@ public:
 
 private:
     detail::Process& Worker();
-    detail::Json Command(std::string_view op, detail::Json fields = detail::Json::object());
-    detail::Json Page(std::string_view op, std::uint64_t since, std::uint64_t limit);
 
     Config config_;
     std::unique_ptr<detail::Process> worker_;

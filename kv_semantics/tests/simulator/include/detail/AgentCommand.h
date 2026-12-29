@@ -27,7 +27,7 @@
 
 namespace sim::detail::cmd {
 
-inline constexpr char Op[] = "op";
+inline constexpr std::string_view Op = "op";
 
 inline constexpr std::string_view StopHeartbeat = "pause";
 inline constexpr std::string_view StartHeartbeat = "resume";

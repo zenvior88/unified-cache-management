@@ -29,8 +29,8 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include "IoBackend.h"
 #include "KVNode.h"
-#include "detail/MemoryIoBackend.h"
 #include "kv_client.h"
 
 namespace sim::tests {

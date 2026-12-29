@@ -32,9 +32,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "IoData.h"
 #include "KVCluster.h"
 #include "KVDataPlane.h"
-#include "detail/IoData.h"
 #include "tests/client_io.h"
 
 using namespace sim;

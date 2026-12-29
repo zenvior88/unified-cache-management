@@ -34,11 +34,10 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "IoData.h"
 #include "KVCluster.h"
 #include "KVDataPlane.h"
 #include "detail/AgentCommand.h"
-#include "detail/IoData.h"
-#include "detail/MemoryIoBackend.h"
 #include "detail/Process.h"
 #include "io_frames.h"
 
