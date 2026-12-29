@@ -78,6 +78,32 @@ if(BUILD_TESTING)
     set(KV_DATAPLANE_KV_CLIENT_LIB "" CACHE FILEPATH
         "Prebuilt libkv_client for the data-plane smoke test")
     set(KV_SEMANTICS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
+    # What a translation unit needs to compile against the production client and
+    # the simulator IO layer: the include directories, without the prebuilt
+    # client library. The adapter and the compile check of the data-plane agent
+    # test both take them from here, so the list exists once.
+    add_library(kv_dataplane_headers INTERFACE)
+    target_include_directories(kv_dataplane_headers INTERFACE
+        include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${KV_SEMANTICS_ROOT}/include
+        ${KV_SEMANTICS_ROOT}/metrics/include
+        ${KV_SEMANTICS_ROOT}/kv_test/include
+        ${KV_SEMANTICS_ROOT}/src
+        ${KV_SEMANTICS_ROOT}/src/client
+        ${KV_SEMANTICS_ROOT}/src/client/task
+        ${KV_SEMANTICS_ROOT}/src/client/utils
+        ${KV_SEMANTICS_ROOT}/src/client/view
+        ${KV_SEMANTICS_ROOT}/src/common
+        ${KV_SEMANTICS_ROOT}/src/common/ds
+        ${KV_SEMANTICS_ROOT}/src/common/logger
+        ${KV_SEMANTICS_ROOT}/src/common/runtime
+        ${KV_SEMANTICS_ROOT}/src/common/utils
+        ${KV_SEMANTICS_ROOT}/src/common/third_party/xxhash
+        ${KV_SEMANTICS_ROOT}/src/trans
+        ${KV_SEMANTICS_ROOT}/src/trans/utils
+        ${KV_SEMANTICS_ROOT}/src/trans_provider)
     if(KV_DATAPLANE_STUB)
         # One io test target: what it is built from, what it links, what has to
         # exist before it, and the ctest labels and timeout it runs with.
@@ -145,25 +171,7 @@ if(BUILD_TESTING)
                 adapter/StubTransProvider.cc
                 adapter/SocketTransProvider.cc
                 tests/client_io.cc)
-            target_include_directories(io_adapter PUBLIC
-                include
-                ${CMAKE_CURRENT_SOURCE_DIR}
-                ${KV_SEMANTICS_ROOT}/include
-                ${KV_SEMANTICS_ROOT}/metrics/include
-                ${KV_SEMANTICS_ROOT}/src
-                ${KV_SEMANTICS_ROOT}/src/client
-                ${KV_SEMANTICS_ROOT}/src/client/task
-                ${KV_SEMANTICS_ROOT}/src/client/utils
-                ${KV_SEMANTICS_ROOT}/src/client/view
-                ${KV_SEMANTICS_ROOT}/src/common
-                ${KV_SEMANTICS_ROOT}/src/common/ds
-                ${KV_SEMANTICS_ROOT}/src/common/logger
-                ${KV_SEMANTICS_ROOT}/src/common/runtime
-                ${KV_SEMANTICS_ROOT}/src/common/utils
-                ${KV_SEMANTICS_ROOT}/src/trans
-                ${KV_SEMANTICS_ROOT}/src/trans/utils
-                ${KV_SEMANTICS_ROOT}/src/trans_provider)
-            target_link_libraries(io_adapter PUBLIC kv_io_stub
+            target_link_libraries(io_adapter PUBLIC kv_dataplane_headers kv_io_stub
                 "${KV_DATAPLANE_KV_CLIENT_LIB}")
             add_io_test(io_namespace_tests
                 SOURCES tests/io_namespace_test.cc
@@ -207,28 +215,9 @@ if(BUILD_TESTING)
             # adapter headers, not the prebuilt client library, so compiling it
             # as an object library keeps it in the ordinary build.
             add_library(agent_dataplane_compile OBJECT ../agent/agent_dataplane_test.cc)
-            target_include_directories(agent_dataplane_compile PRIVATE
-                include
-                ${CMAKE_CURRENT_SOURCE_DIR}
-                ../agent
-                ${KV_SEMANTICS_ROOT}/include
-                ${KV_SEMANTICS_ROOT}/metrics/include
-                ${KV_SEMANTICS_ROOT}/kv_test/include
-                ${KV_SEMANTICS_ROOT}/src
-                ${KV_SEMANTICS_ROOT}/src/client
-                ${KV_SEMANTICS_ROOT}/src/client/task
-                ${KV_SEMANTICS_ROOT}/src/client/utils
-                ${KV_SEMANTICS_ROOT}/src/client/view
-                ${KV_SEMANTICS_ROOT}/src/common
-                ${KV_SEMANTICS_ROOT}/src/common/ds
-                ${KV_SEMANTICS_ROOT}/src/common/logger
-                ${KV_SEMANTICS_ROOT}/src/common/runtime
-                ${KV_SEMANTICS_ROOT}/src/common/utils
-                ${KV_SEMANTICS_ROOT}/src/common/third_party/xxhash
-                ${KV_SEMANTICS_ROOT}/src/trans
-                ${KV_SEMANTICS_ROOT}/src/trans/utils
-                ${KV_SEMANTICS_ROOT}/src/trans_provider)
-            target_link_libraries(agent_dataplane_compile PRIVATE GTest::Main kv_process)
+            target_include_directories(agent_dataplane_compile PRIVATE ../agent)
+            target_link_libraries(agent_dataplane_compile PRIVATE
+                kv_dataplane_headers GTest::Main kv_process)
         endif()
 
         # CTest invokes the launcher with one exact GTest filter and one fresh MON.
