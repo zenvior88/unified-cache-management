@@ -26,10 +26,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 find_package(Threads REQUIRED)
-# The control channel names its JSON keys with std::string_view, which nlohmann
-# only accepts as an object key through a transparent default comparator: that
-# is the std::less<> default of 3.11 and later.
-find_package(nlohmann_json 3.11 REQUIRED)
+find_package(nlohmann_json REQUIRED)
 
 add_library(kv_process STATIC src/Process.cc)
 target_include_directories(kv_process PUBLIC include)

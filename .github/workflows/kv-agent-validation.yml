@@ -19,7 +19,7 @@ on:
         default: '3'
         required: true
   push:
-    branches: [pr/agent-sync]
+    branches: [pr/agent-sync, ci/kv-agent-io-stub]
     paths:
       - '.github/workflows/kv-agent-validation.yml'
       - 'kv_semantics/agent/**'
