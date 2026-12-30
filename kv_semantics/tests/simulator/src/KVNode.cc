@@ -117,27 +117,41 @@ void KVNode::StartNode(bool markIn)
     // The data plane comes up with the Agent the first time the node starts and
     // after a node level stop. An execution body level fault never brings it
     // back here: the Agent and the data plane are independent from then on.
-    const bool bringDataPlane = nodeDown;
     StartAgent(markIn);
-    if (bringDataPlane && KVDataPlane::Available()) { dataPlane->Start(); }
+    StartDataPlane();
+}
+
+void KVNode::StartDataPlane()
+{
+    if (nodeDown && KVDataPlane::Available()) { dataPlane->Start(); }
     nodeDown = false;
 }
 
 void KVNode::StartAgent(bool markIn)
 {
-    if (IsRunning()) return;
+    if (!IsRunning()) RegisterAgent(LaunchAgent(), markIn);
+}
+
+std::unique_ptr<detail::Process> KVNode::LaunchAgent()
+{
+    if (key.empty()) {
+        uid = uuid();
+        key = cluster.Admin().CreateOsd(id, uid);
+    }
+    const auto& config = cluster.config;
+    auto label = "node-" + std::to_string(id);
+    std::vector<std::string> argv{(detail::resources() / "kv-osd-agent-worker").string(),
+                                  config.agent_library.string()};
+    return std::make_unique<detail::Process>(cluster.directory->path, label, argv,
+                                             config.shutdown_timeout, true);
+}
+
+void KVNode::RegisterAgent(std::unique_ptr<detail::Process> child, bool markIn)
+{
     const auto& config = cluster.config;
     auto& admin = cluster.Admin();
     auto endpoint = io::EndpointKey(ip, static_cast<std::uint32_t>(config.port));
     auto label = "node-" + std::to_string(id);
-    if (key.empty()) {
-        uid = uuid();
-        key = admin.CreateOsd(id, uid);
-    }
-    std::vector<std::string> argv{(detail::resources() / "kv-osd-agent-worker").string(),
-                                  config.agent_library.string()};
-    auto child = std::make_unique<detail::Process>(cluster.directory->path, label, argv,
-                                                   config.shutdown_timeout, true);
     detail::Json init = {
         {"id",        id                       },
         {"uuid",      uid                      },

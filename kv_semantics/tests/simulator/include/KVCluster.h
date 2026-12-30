@@ -25,6 +25,7 @@
 #pragma once
 #include <chrono>
 #include <filesystem>
+#include <ios>
 #include <map>
 #include <memory>
 #include <set>
@@ -118,6 +119,8 @@ public:
     size_t Size() const { return nodes.size(); }
     void Start();
     void PrepareNodes();
+    void PrepareScaleNodes(bool markIn);
+    void ReportCrushUpdates();
     SyncPoint sync;
     void Stop();
 
@@ -132,6 +135,7 @@ private:
     std::unique_ptr<detail::CephAdminAdapter> admin;
     std::map<int, std::unique_ptr<KVNode>> nodes;
     std::vector<std::unique_ptr<KVGroup>> groups;
+    std::map<int, std::streampos> logOffsets;
     int nextNode = 0;
 };
 

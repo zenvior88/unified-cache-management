@@ -24,7 +24,7 @@ on:
         default: '3'
         required: true
   push:
-    branches: [pr/agent-sync, ci/kv-agent-io-stub, ci/kv-io-sim-no-client]
+    branches: [pr/agent-sync, ci/kv-agent-io-stub, ci/kv-io-sim-no-client, exp/kv-scale-no-backoff]
     paths:
       - '.github/workflows/kv-agent-validation.yml'
       - 'kv_semantics/agent/**'
@@ -159,6 +159,9 @@ jobs:
           KV_SCALE_NODES: ${{ inputs.scale_nodes || (contains(github.event.head_commit.message, '[scale:128]') && '128') || '8' }}
         run: |
           echo "Scale suite with $KV_SCALE_NODES nodes"
+          bash kv_semantics/scripts/sample-kv-runner.sh &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
           docker run --rm --init --network none \
             -e KV_SCALE_NODES -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \

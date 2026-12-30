@@ -26,6 +26,10 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <iostream>
 #include <set>
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
@@ -105,6 +109,50 @@ void KVCluster::PrepareNodes()
 {
     for (auto& [id, node] : nodes)
         if (!node->IsRunning()) node->StartNode(false);
+}
+
+void KVCluster::PrepareScaleNodes(bool markIn)
+{
+    // Reserve IDs in order, overlapping registration with previous workers' startup.
+    const auto start = std::chrono::steady_clock::now();
+    std::deque<std::future<void>> pending;
+    std::vector<KVNode*> started;
+    Admin();
+    for (auto& [id, node] : nodes) {
+        if (node->IsRunning()) continue;
+        if (pending.size() == 8) {
+            pending.front().get();
+            pending.pop_front();
+        }
+        // PR_SET_PDEATHSIG ties each worker to its spawning thread, so fork here.
+        auto child = node->LaunchAgent();
+        pending.push_back(std::async(std::launch::async, &KVNode::RegisterAgent, node.get(),
+                                     std::move(child), markIn));
+        started.push_back(node.get());
+    }
+    for (auto& task : pending) task.get();
+    for (auto* node : started) node->StartDataPlane();
+    const auto count = started.size();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    if (count > 0)
+        std::cout << "scale-setup nodes=" << count << " in=" << markIn
+                  << " seconds=" << std::chrono::duration<double>(elapsed).count() << std::endl;
+}
+
+void KVCluster::ReportCrushUpdates()
+{
+    for (const auto& [id, node] : nodes) {
+        const auto name = "node-" + std::to_string(id);
+        std::ifstream log(directory->path / name / (name + ".log"));
+        if (!log) continue;
+        const auto end = log.seekg(0, std::ios::end).tellg();
+        log.seekg(logOffsets[id]);
+        logOffsets[id] = end;
+        std::string line;
+        while (std::getline(log, line))
+            if (line.rfind("scale-crush ", 0) == 0)
+                std::cout << "worker=" << id << " " << line << '\n';
+    }
 }
 
 void KVCluster::Start()

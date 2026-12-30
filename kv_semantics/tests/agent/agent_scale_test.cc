@@ -141,8 +141,11 @@ protected:
             batch.push_back(id);
             operations.insert(result.operation);
         }
+        cluster->ReportCrushUpdates();
+        std::cout << "scale-measure begin workers=" << batch.size() << std::endl;
         sim::ParallelFor(batch, cluster->sync, [&](int id) { results.at(id).Run(); });
         for (auto op : operations) Report(op, results);
+        cluster->ReportCrushUpdates();
     }
 
     void RunBatch(int leavingGroups, bool partial = false)
@@ -150,9 +153,12 @@ protected:
         // Start existing groups before registering the new nodes as OUT.
         for (int g = 0; g < groups; ++g) {
             cluster->AddGroup().CreatePool(Pool(g), groupSize, {Namespace(g)});
-            if (g + 1 == leavingGroups) cluster->Start();
+            if (g + 1 == leavingGroups) {
+                cluster->PrepareScaleNodes(true);
+                cluster->Start();
+            }
         }
-        cluster->PrepareNodes();
+        cluster->PrepareScaleNodes(false);
 
         const auto ids = cluster->NodeIds();
         std::map<int, Result> results;
@@ -228,7 +234,7 @@ protected:
             owners.push_back(&group);
         }
         const auto ids = cluster->NodeIds();
-        for (int id : ids) cluster->GetNode(id).Start();
+        cluster->PrepareScaleNodes(true);
 
         std::map<int, Result> results;
         std::vector<std::set<int>> members(groups);

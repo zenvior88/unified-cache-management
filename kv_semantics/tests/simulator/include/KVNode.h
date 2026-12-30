@@ -102,6 +102,9 @@ public:
 private:
     friend class KVCluster;
     friend class KVGroup;
+    std::unique_ptr<detail::Process> LaunchAgent();
+    void RegisterAgent(std::unique_ptr<detail::Process> child, bool markIn);
+    void StartDataPlane();
     void StartNode(bool markIn);
     void StartAgent(bool markIn);
     std::string pool;

@@ -31,6 +31,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -92,9 +93,6 @@ constexpr int KV_OSD_AGENT_PG_NUM = 4;
 constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
 // crush map 读-改-写: 版本冲突 (mon 返回 -EPERM) 时重新读取并重试的次数上限
 constexpr int CRUSH_UPDATE_RETRY_MAX = 32;
-// 版本冲突重试退避: 指数增长, 上限与随机抖动范围(毫秒), 降低多节点同时重试的碰撞
-constexpr int CRUSH_UPDATE_RETRY_BASE_MS = 100;
-constexpr int CRUSH_UPDATE_RETRY_MAX_MS = 30000;
 
 std::string make_crush_root_name(std::string_view kv_pool)
 {
@@ -2291,21 +2289,29 @@ private:
     template <typename BuildFn>
     int32_t update_crush_map(BuildFn&& build)
     {
-        // 本地随机源: 不复用成员 rng (它被 asio 线程的心跳抖动并发使用), 避免数据竞争.
-        std::mt19937 retry_rng(std::random_device{}());
+        const auto start = std::chrono::steady_clock::now();
+        auto finish = [&](int conflicts, int32_t status) {
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            std::fprintf(
+                stderr, "scale-crush conflicts=%d status=%d elapsed_ms=%lld\n", conflicts,
+                static_cast<int>(status),
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+            return status;
+        };
         int32_t last_ret = -EPERM;
         for (int attempt = 1; attempt <= CRUSH_UPDATE_RETRY_MAX; ++attempt) {
             CrushWrapper crush;
             uint32_t version = 0;
             int32_t ret = fetch_crush_snapshot(&crush, &version);
-            if (ret < 0) { return ret; }
+            if (ret < 0) { return finish(attempt - 1, ret); }
 
             ret = build(crush, version);
-            if (ret != 0) { return ret; }
+            if (ret != 0) { return finish(attempt - 1, ret); }
 
             std::string submit_outs;
             ret = submit_crush_map(&crush, version, &submit_outs);
-            if (ret == 0) { return 0; }
+            if (ret == 0) { return finish(attempt - 1, 0); }
             last_ret = ret;
 
             // 可重试的两类错误:
@@ -2313,37 +2319,15 @@ private:
             //   -EINVAL 且 outs 提示 "pool X references crush_rule Y but it is not present":
             //     并发 pool create 撞上 rule 删除, 重新取快照(含新 pool)后再试.
             const bool pool_rule_race =
-                ret == -EINVAL &&
-                submit_outs.find("references crush_rule") != std::string::npos;
-            if (ret != -EPERM && !pool_rule_race) { return ret; }
+                ret == -EINVAL && submit_outs.find("references crush_rule") != std::string::npos;
+            if (ret != -EPERM && !pool_rule_race) { return finish(attempt - 1, ret); }
 
-            // 指数退避 + 随机抖动, 避免多节点同一时刻重试再次撞车.
-            if (attempt < CRUSH_UPDATE_RETRY_MAX) {
-                const int shift = std::min(attempt - 1, 20);
-                const int base_ms = std::min(CRUSH_UPDATE_RETRY_MAX_MS,
-                                             CRUSH_UPDATE_RETRY_BASE_MS << shift);
-                // 在 [base/2, base] 内随机, 既保证等待又打散各节点的重试时刻.
-                std::uniform_int_distribution<int> jitter(base_ms / 2, base_ms);
-                const int sleep_ms = jitter(retry_rng);
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "crush map update conflict (" + cpp_strerror(ret) +
-                              ", prior_version=" + std::to_string(version) + "), backoff " +
-                              std::to_string(sleep_ms) + "ms and retry " +
-                              std::to_string(attempt) + "/" +
-                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
-                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-            } else {
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "crush map update conflict (" + cpp_strerror(ret) +
-                              ", prior_version=" + std::to_string(version) + "), retry " +
-                              std::to_string(attempt) + "/" +
-                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
-            }
+            // Experiment: fetch a fresh snapshot immediately on a retryable conflict.
         }
         AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                   "crush map update failed after " + std::to_string(CRUSH_UPDATE_RETRY_MAX) +
                       " retries, last error: " + cpp_strerror(last_ret));
-        return last_ret;
+        return finish(CRUSH_UPDATE_RETRY_MAX, last_ret);
     }
 
     // 在本地 crush map 上确保 root bucket 存在 (对应 osd crush add-bucket).
