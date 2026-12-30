@@ -61,7 +61,7 @@ RequestBuffers ResolveBuffers(const IoRequest& request, const Sqe& sqe)
         case Opcode::kBatchStore:
         case Opcode::kBatchRetrieve:
             if (!request.resolve) {
-                throw std::invalid_argument("batch request without an address resolver");
+                throw InvalidField("batch request without an address resolver");
             }
             buffers.entries.reserve(sqe.entries.size());
             for (const auto& entry : sqe.entries) {
@@ -75,7 +75,16 @@ RequestBuffers ResolveBuffers(const IoRequest& request, const Sqe& sqe)
 
 }  // namespace
 
-MemoryIoBackend::MemoryIoBackend(NodeTable nodes) : nodes_(std::move(nodes)) {}
+MemoryIoBackend::MemoryIoBackend(NodeTable nodes)
+    : MemoryIoBackend(std::move(nodes), std::make_unique<MemoryIoStore>())
+{
+}
+
+MemoryIoBackend::MemoryIoBackend(NodeTable nodes, std::unique_ptr<IoStore> store)
+    : nodes_(std::move(nodes)), store_(std::move(store))
+{
+    if (!store_) { throw std::invalid_argument("a device needs a store"); }
+}
 
 Handle MemoryIoBackend::Connect(const Endpoint& endpoint)
 {
@@ -173,7 +182,9 @@ void MemoryIoBackend::SetForcedEntryResult(Opcode opcode, std::uint8_t code)
     if (opcode != Opcode::kBatchStore && opcode != Opcode::kBatchRetrieve) {
         throw std::invalid_argument("forced entry results apply to batch opcodes only");
     }
-    if (code > 0xF) { throw std::invalid_argument("an entry result must fit a nibble"); }
+    if (code > kBatchEntryNotIntegrity) {
+        throw std::invalid_argument("an entry result must be one of the protocol codes");
+    }
     std::lock_guard lock(mutex_);
     forcedEntryResults_[opcode] = code;
 }
@@ -262,8 +273,8 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
             // An application level refusal: the client must not treat it as a
             // link failure and fail over.
             refused.status = kStatusInvalidField;
-            store_.Record(RequestRecord{sequence_, node, sqe.namespaceId, sqe.opcode, sqe.cid,
-                                        violatedKey, sqe.bufferLength, refused.status, 0});
+            store_->Record(RequestRecord{sequence_, node, sqe.namespaceId, sqe.opcode, sqe.cid,
+                                         violatedKey, sqe.bufferLength, refused.status, 0});
             if (dropCompletions_) { return std::nullopt; }
             return refused;
         }
@@ -283,55 +294,60 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
             case Opcode::kStore: {
                 const auto& key = sqe.keys.front();
                 if (buffers.payload == nullptr || sqe.bufferLength > buffers.capacity) {
-                    // The device cannot reach the memory the request wants to
-                    // store. That is an application level error, not a link
-                    // failure, and nothing may reach the store.
-                    cqe.status = kStatusInvalidField;
+                    cqe.status = kStatusCheckResultBuffer;
                     break;
                 }
-                matched = store_.Contains(node, sqe.namespaceId, key) ? 1U : 0U;
-                store_.Put(node, sqe.namespaceId, key,
-                           Bytes(buffers.payload, buffers.payload + sqe.bufferLength));
+                matched = store_->Contains(node, sqe.namespaceId, key) ? 1U : 0U;
+                switch (store_->PutAt(node, sqe.namespaceId, key, sqe.offset, buffers.payload,
+                                      sqe.bufferLength)) {
+                    case StoreResult::kOk: break;
+                    case StoreResult::kTooLarge: cqe.status = kStatusOutOfCreateSize; break;
+                    case StoreResult::kWriteFailed: cqe.status = kStatusWriteFault; break;
+                    default: cqe.status = kStatusInternalError; break;
+                }
                 break;
             }
             case Opcode::kRetrieve: {
-                Bytes value;
-                if (!store_.Get(node, sqe.namespaceId, sqe.keys.front(), value)) {
-                    // A single key retrieve has no per key result buffer, so a miss
-                    // travels as the key-not-exist status.
-                    cqe.status = kStatusKeyNotExist;
-                    break;
-                }
+                const auto& key = sqe.keys.front();
                 if (buffers.payload == nullptr) {
-                    // The entry exists and the device cannot hand it back.
-                    cqe.status = kStatusInvalidField;
+                    cqe.status = store_->Contains(node, sqe.namespaceId, key)
+                                     ? kStatusCheckResultBuffer
+                                     : kStatusKeyNotExist;
                     break;
                 }
-                matched = 1;
-                const auto copied = std::min(
-                    {value.size(), static_cast<std::size_t>(sqe.bufferLength), buffers.capacity});
-                std::copy(value.begin(), value.begin() + static_cast<std::ptrdiff_t>(copied),
-                          buffers.payload);
+                switch (store_->GetAt(
+                    node, sqe.namespaceId, key, sqe.offset,
+                    std::min(static_cast<std::size_t>(sqe.bufferLength), buffers.capacity),
+                    buffers.payload)) {
+                    case StoreResult::kOk: matched = 1; break;
+                    case StoreResult::kNotFound: cqe.status = kStatusKeyNotExist; break;
+                    case StoreResult::kReadFailed: cqe.status = kStatusUnrecoveredReadError; break;
+                    case StoreResult::kTooLarge: cqe.status = kStatusOutOfCreateSize; break;
+                    default: cqe.status = kStatusInternalError; break;
+                }
                 break;
             }
             case Opcode::kDelete: {
-                // Deleting an absent key succeeds, so a result bit only marks a
-                // delete that failed. The stub never fails one, so the completion
-                // stays successful and carries no result buffer.
-                for (const auto& key : sqe.keys) {
-                    if (store_.Contains(node, sqe.namespaceId, key)) {
-                        store_.Erase(node, sqe.namespaceId, key);
-                        ++matched;
+                std::vector<bool> failed(sqe.keys.size(), false);
+                bool anyFailed = false;
+                for (std::size_t index = 0; index < sqe.keys.size(); ++index) {
+                    const auto& key = sqe.keys[index];
+                    if (store_->Contains(node, sqe.namespaceId, key)) { ++matched; }
+                    if (store_->Erase(node, sqe.namespaceId, key) != StoreResult::kOk) {
+                        failed[index] = true;
+                        anyFailed = true;
                     }
+                }
+                if (anyFailed) {
+                    cqe.status = kStatusCheckResultBuffer;
+                    cqe.result = PackResultBits(failed);
                 }
                 break;
             }
             case Opcode::kExist: {
-                // Without seek control the appliance stops at the first missing key
-                // and reports how many leading keys exist.
                 std::vector<bool> present(sqe.keys.size(), false);
                 for (std::size_t index = 0; index < sqe.keys.size(); ++index) {
-                    if (!store_.Contains(node, sqe.namespaceId, sqe.keys[index])) {
+                    if (!store_->Contains(node, sqe.namespaceId, sqe.keys[index])) {
                         if (!sqe.sc) { break; }
                         continue;
                     }
@@ -351,14 +367,14 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
                     const auto& entry = sqe.entries[index];
                     auto* buffer = buffers.entries[index];
                     if (buffer == nullptr) {
-                        // Not a missing key and not something a retry fixes:
-                        // the device cannot reach the memory of this entry.
                         results[index] = kBatchEntryRetryNotAdvised;
                         continue;
                     }
-                    store_.Put(node, sqe.namespaceId, entry.key,
-                               Bytes(buffer, buffer + entry.length));
-                    ++matched;
+                    switch (store_->PutAt(node, sqe.namespaceId, entry.key, entry.offset, buffer,
+                                          entry.length)) {
+                        case StoreResult::kOk: ++matched; break;
+                        default: results[index] = kBatchEntryRetryNotAdvised; break;
+                    }
                 }
                 if (std::any_of(results.begin(), results.end(),
                                 [](std::uint8_t result) { return result != kBatchEntryOk; })) {
@@ -371,21 +387,17 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
                 Bytes results(sqe.entries.size(), kBatchEntryOk);
                 for (std::size_t index = 0; index < sqe.entries.size(); ++index) {
                     const auto& entry = sqe.entries[index];
-                    Bytes value;
-                    if (!store_.Get(node, sqe.namespaceId, entry.key, value)) {
-                        results[index] = kBatchEntryKeyNotFound;
-                        continue;
-                    }
                     auto* buffer = buffers.entries[index];
                     if (buffer == nullptr) {
                         results[index] = kBatchEntryRetryNotAdvised;
                         continue;
                     }
-                    const auto copied =
-                        std::min(value.size(), static_cast<std::size_t>(entry.length));
-                    std::copy(value.begin(), value.begin() + static_cast<std::ptrdiff_t>(copied),
-                              buffer);
-                    ++matched;
+                    switch (store_->GetAt(node, sqe.namespaceId, entry.key, entry.offset,
+                                          entry.length, buffer)) {
+                        case StoreResult::kOk: ++matched; break;
+                        case StoreResult::kNotFound: results[index] = kBatchEntryKeyNotFound; break;
+                        default: results[index] = kBatchEntryRetryNotAdvised; break;
+                    }
                 }
                 if (std::any_of(results.begin(), results.end(),
                                 [](std::uint8_t result) { return result != kBatchEntryOk; })) {
@@ -394,13 +406,8 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
                 }
                 break;
             }
-            case Opcode::kKeepAlive:
-                // The probe reads and writes nothing, so a device that is there
-                // completes it with a plain success and no result buffer. The
-                // faults above still apply: finding out whether the device
-                // answers is what a probe is for.
-                break;
-            default: throw std::invalid_argument("unsupported KV opcode");
+            case Opcode::kKeepAlive: break;
+            default: throw InvalidField("unsupported KV opcode");
         }
 
     const auto forced = forcedEntryResults_.find(sqe.opcode);
@@ -421,9 +428,9 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
     if (requestKeys.empty()) {
         for (const auto& entry : sqe.entries) { requestKeys.push_back(entry.key); }
     }
-    store_.Record(RequestRecord{++sequence_, node, sqe.namespaceId, sqe.opcode, sqe.cid,
-                                recordedKey, sqe.bufferLength, cqe.status, matched,
-                                std::move(requestKeys)});
+    store_->Record(RequestRecord{++sequence_, node, sqe.namespaceId, sqe.opcode, sqe.cid,
+                                 recordedKey, sqe.bufferLength, cqe.status, matched,
+                                 std::move(requestKeys)});
     if (dropCompletions_) { return std::nullopt; }
     return cqe;
 }

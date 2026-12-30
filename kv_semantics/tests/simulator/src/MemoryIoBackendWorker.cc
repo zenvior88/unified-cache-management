@@ -40,6 +40,7 @@
 //
 // Usage: kv-memory-io-backend-worker <control-fd>
 //   init     {"id": 3, "address": "127.20.1.13:6810"}   port 0 picks a free one
+//            {"id": 3, "address": "127.20.1.13:6810", "store": "/tmp/kv-store"}
 //   request  {"op": "setNamespaces", "namespaces": ["images", 7]}
 //            {"op": "setBusy", "busy": true}
 //            {"op": "setLinkFailure", "failed": true}
@@ -61,6 +62,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -110,13 +112,19 @@ io::MemoryIoBackend::NodeTable NodeTableOf(const io::Endpoint& endpoint, std::ui
     };
 }
 
+std::unique_ptr<io::IoStore> StoreOf(const std::filesystem::path& root)
+{
+    if (root.empty()) { return std::make_unique<io::MemoryIoStore>(); }
+    return std::make_unique<io::FileIoStore>(root);
+}
+
 // The device this process owns: one backend, one node id, one connection to
 // that node. MemoryIoBackend keeps plain containers, so every call is
 // serialized. A delayed request therefore delays the whole node, which is what
 // a slow device looks like.
 class Node {
 public:
-    Node(std::uint32_t id, const io::Endpoint& endpoint);
+    Node(std::uint32_t id, const io::Endpoint& endpoint, std::filesystem::path storeRoot);
 
     // Runs one request frame and returns the answer frame, or std::nullopt
     // when the completion is dropped on purpose.
@@ -137,10 +145,10 @@ private:
     detail::WorkerControl control_;
 };
 
-Node::Node(std::uint32_t id, const io::Endpoint& endpoint)
+Node::Node(std::uint32_t id, const io::Endpoint& endpoint, std::filesystem::path storeRoot)
     : id_(id),
       endpoint_(endpoint),
-      backend_(NodeTableOf(endpoint, id)),
+      backend_(NodeTableOf(endpoint, id), StoreOf(storeRoot)),
       control_(id, endpoint, backend_)
 {
     handle_ = backend_.Connect(endpoint_);
@@ -174,9 +182,10 @@ std::optional<io::IoFrame> Node::Answer(io::IoFrame& frame)
         const auto answer = backend_.Submit(submitted);
         if (!answer.has_value()) { return std::nullopt; }
         cqe = *answer;
-    } catch (const std::invalid_argument&) {
-        // A request the device cannot decode is refused with the status the
-        // strict policy uses for a request it does not accept.
+    } catch (const io::UnsupportedOpcode&) {
+        cqe.cid = frame.cid;
+        cqe.status = io::kStatusInvalidCommandOpcode;
+    } catch (const io::InvalidField&) {
         cqe.cid = frame.cid;
         cqe.status = io::kStatusInvalidField;
     } catch (const std::exception& error) {
@@ -377,7 +386,11 @@ int main(int argc, char** argv)
         const auto init = detail::receivePacket(control, -1);
         if (init.is_null()) { throw std::runtime_error("no init packet on the control channel"); }
         Listener listener(EndpointOf(init.at("address").get<std::string>()));
-        auto node = std::make_shared<Node>(init.at("id").get<std::uint32_t>(), listener.Endpoint());
+        const auto store = init.contains("store") && init.at("store").is_string()
+                               ? init.at("store").get<std::string>()
+                               : std::string{};
+        auto node =
+            std::make_shared<Node>(init.at("id").get<std::uint32_t>(), listener.Endpoint(), store);
         listener.Start(node);
         serve(control, [&](const Json& request) { return node->Control(request); });
         return 0;

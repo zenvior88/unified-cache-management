@@ -129,7 +129,7 @@ if(BUILD_TESTING)
         endfunction()
 
         add_io_test(io_stub_tests
-            SOURCES tests/io_wire_test.cc tests/io_backend_test.cc
+            SOURCES tests/io_wire_test.cc tests/io_backend_test.cc tests/io_file_store_test.cc
             LINK kv_io_stub GTest::Main
             LABELS io-stub TIMEOUT 60)
 

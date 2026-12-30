@@ -92,9 +92,11 @@ TEST_F(NamespaceTest, OneClientCanWriteTheSameKeyToDifferentNamespaces)
     ASSERT_EQ(writes.size(), 2u);
     ASSERT_EQ(writes[0].key, writes[1].key);
     io::Bytes loaded;
-    ASSERT_TRUE(store.Get(writes[0].node, io::NamespaceId("images"), writes[0].key, loaded));
+    ASSERT_EQ(store.Get(writes[0].node, io::NamespaceId("images"), writes[0].key, loaded),
+              io::StoreResult::kOk);
     EXPECT_EQ(loaded, image);
-    ASSERT_TRUE(store.Get(writes[1].node, io::NamespaceId("videos"), writes[1].key, loaded));
+    ASSERT_EQ(store.Get(writes[1].node, io::NamespaceId("videos"), writes[1].key, loaded),
+              io::StoreResult::kOk);
     EXPECT_EQ(loaded, video);
 
     ASSERT_TRUE(ops.Get("images", "shared-key", kValueSize, loaded).ok());

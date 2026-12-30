@@ -23,8 +23,11 @@
  * */
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -436,6 +439,102 @@ TEST_F(IoBackendTest, KeepAliveSeesTheFaultsOfTheDevice)
     EXPECT_EQ(completion->status, kStatusInternalError);
 }
 
+TEST_F(IoBackendTest, StoreAtOffsetGrowsTheValueWithZeros)
+{
+    const auto key = MakeKey(90);
+    const auto block = MakeValue(key, 512);
+    data = block;
+    auto sqe = Single(Opcode::kStore, 30, 1, key);
+    sqe.offset = 512;
+    sqe.bufferLength = 512;
+    const auto completion = Submit(first, sqe);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->status, kStatusOk);
+
+    data.assign(1024, 0xFF);
+    auto load = Single(Opcode::kRetrieve, 31, 1, key);
+    load.bufferLength = 1024;
+    const auto loaded = Submit(first, load);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->status, kStatusOk);
+    Bytes expected(512, 0);
+    expected.insert(expected.end(), block.begin(), block.end());
+    EXPECT_EQ(data, expected);
+}
+
+TEST_F(IoBackendTest, StoreAtOffsetOverwritesInPlace)
+{
+    const auto key = MakeKey(91);
+    const auto original = MakeValue(key, 1024);
+    data = original;
+    auto store = Single(Opcode::kStore, 32, 1, key);
+    store.bufferLength = 1024;
+    ASSERT_TRUE(Submit(first, store).has_value());
+
+    const auto patch = MakeValue(MakeKey(92), 512);
+    data = patch;
+    auto overwrite = Single(Opcode::kStore, 33, 1, key);
+    overwrite.offset = 512;
+    overwrite.bufferLength = 512;
+    ASSERT_TRUE(Submit(first, overwrite).has_value());
+
+    data.assign(1024, 0xFF);
+    auto load = Single(Opcode::kRetrieve, 34, 1, key);
+    load.bufferLength = 1024;
+    ASSERT_TRUE(Submit(first, load).has_value());
+    Bytes expected(original.begin(), original.begin() + 512);
+    expected.insert(expected.end(), patch.begin(), patch.end());
+    EXPECT_EQ(data, expected);
+}
+
+TEST_F(IoBackendTest, RetrieveAtOffsetZeroFillsPastTheValue)
+{
+    const auto key = MakeKey(93);
+    data = MakeValue(key, 512);
+    auto store = Single(Opcode::kStore, 35, 1, key);
+    store.bufferLength = 512;
+    ASSERT_TRUE(Submit(first, store).has_value());
+
+    data.assign(1024, 0xFF);
+    auto sqe = Single(Opcode::kRetrieve, 36, 1, key);
+    sqe.offset = 512;
+    sqe.bufferLength = 1024;
+    const auto completion = Submit(first, sqe);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->status, kStatusOk);
+    EXPECT_EQ(data, Bytes(1024, 0));
+}
+
+TEST_F(IoBackendTest, BatchEntriesHonourTheirOffset)
+{
+    const auto key = MakeKey(94);
+    const auto block = MakeValue(key, 512);
+    Sqe store;
+    store.cid = 37;
+    store.opcode = Opcode::kBatchStore;
+    store.namespaceId = 1;
+    store.entries.push_back({512, key, 0x1000, 0, 512});
+    entryBuffers[0x1000] = block;
+
+    const auto written = Submit(first, store);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(written->status, kStatusOk);
+
+    Sqe retrieve;
+    retrieve.cid = 38;
+    retrieve.opcode = Opcode::kBatchRetrieve;
+    retrieve.namespaceId = 1;
+    retrieve.entries.push_back({0, key, 0x2000, 0, 1024});
+    entryBuffers[0x2000] = Bytes(1024, 0xFF);
+
+    const auto loaded = Submit(first, retrieve);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->status, kStatusOk);
+    Bytes expected(512, 0);
+    expected.insert(expected.end(), block.begin(), block.end());
+    EXPECT_EQ(entryBuffers[0x2000], expected);
+}
+
 TEST_F(IoBackendTest, DropSuppressesCompletion)
 {
     // A dropped completion is not a lost write: the entry still lands.
@@ -596,9 +695,9 @@ TEST_F(IoBackendTest, StoreWithoutAReachableBufferIsRefused)
 
     const auto completion = Submit(first, sqe);
     ASSERT_TRUE(completion.has_value());
-    EXPECT_EQ(completion->status, kStatusInvalidField);
+    EXPECT_EQ(completion->status, kStatusCheckResultBuffer);
     EXPECT_EQ(backend.Store().CountForNode(1), 0u);
-    EXPECT_EQ(backend.Store().Requests().back().status, kStatusInvalidField);
+    EXPECT_EQ(backend.Store().Requests().back().status, kStatusCheckResultBuffer);
 }
 
 TEST_F(IoBackendTest, RetrieveWithoutAReachableBufferIsRefused)
@@ -614,7 +713,7 @@ TEST_F(IoBackendTest, RetrieveWithoutAReachableBufferIsRefused)
 
     const auto completion = Submit(first, sqe);
     ASSERT_TRUE(completion.has_value());
-    EXPECT_EQ(completion->status, kStatusInvalidField);
+    EXPECT_EQ(completion->status, kStatusCheckResultBuffer);
     EXPECT_EQ(backend.Store().Requests().back().matched, 0u);
 }
 
@@ -691,6 +790,58 @@ TEST_F(IoBackendTest, ForcedEntryResultOnlyRewritesASuccess)
     ASSERT_TRUE(completion.has_value());
     EXPECT_EQ(completion->status, kStatusOk);
     EXPECT_TRUE(completion->result.empty());
+}
+
+TEST(IoBackend, AnObjectPastTheLimitIsRefused)
+{
+    MemoryIoBackend backend{TwoNodes(), std::make_unique<MemoryIoStore>(1024)};
+    const auto handle = backend.Connect(kFirstEndpoint);
+    Bytes data(512, 7);
+    std::vector<std::uint32_t> flag(kCqeDwords + 2, 0);
+
+    Sqe sqe;
+    sqe.cid = 1;
+    sqe.opcode = Opcode::kStore;
+    sqe.namespaceId = 1;
+    sqe.offset = 1024;
+    sqe.bufferLength = 512;
+    sqe.keys.push_back(MakeKey(1));
+
+    const auto encoded = EncodeSqe(sqe);
+    const IoRequest request{
+        handle, encoded.data(), encoded.size(), data.data(), data.size(), flag.data(), {}};
+    const auto completion = backend.Submit(request);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->status, kStatusOutOfCreateSize);
+    EXPECT_EQ(backend.Store().CountForNode(1), 0u);
+}
+
+TEST(IoBackend, AStorageFailureIsAWriteFault)
+{
+    const auto root = std::filesystem::temp_directory_path() / "kv-io-not-a-directory";
+    std::filesystem::remove_all(root);
+    {
+        std::ofstream create(root);
+    }
+    MemoryIoBackend backend{TwoNodes(), std::make_unique<FileIoStore>(root / "store")};
+    const auto handle = backend.Connect(kFirstEndpoint);
+    Bytes data(512, 7);
+    std::vector<std::uint32_t> flag(kCqeDwords + 2, 0);
+
+    Sqe sqe;
+    sqe.cid = 1;
+    sqe.opcode = Opcode::kStore;
+    sqe.namespaceId = 1;
+    sqe.bufferLength = 512;
+    sqe.keys.push_back(MakeKey(1));
+
+    const auto encoded = EncodeSqe(sqe);
+    const IoRequest request{
+        handle, encoded.data(), encoded.size(), data.data(), data.size(), flag.data(), {}};
+    const auto completion = backend.Submit(request);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->status, kStatusWriteFault);
+    std::filesystem::remove(root);
 }
 
 }  // namespace

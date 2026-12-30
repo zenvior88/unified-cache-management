@@ -97,13 +97,20 @@ struct RequestRecord {
 
 using RequestList = std::vector<RequestRecord>;
 
-// Completion status that asks the client to read the per key result buffer.
-inline constexpr std::uint16_t kStatusOk = 0;
-inline constexpr std::uint16_t kStatusCheckResultBuffer = 0x732;
-inline constexpr std::uint16_t kStatusInternalError = 0x006;
+inline constexpr std::uint16_t kStatusOk = 0x000;
+inline constexpr std::uint16_t kStatusInvalidCommandOpcode = 0x001;
 inline constexpr std::uint16_t kStatusInvalidField = 0x002;
+inline constexpr std::uint16_t kStatusInternalError = 0x006;
+inline constexpr std::uint16_t kStatusWriteFault = 0x280;
+inline constexpr std::uint16_t kStatusUnrecoveredReadError = 0x281;
+inline constexpr std::uint16_t kStatusUnwrittenBlock = 0x287;
 inline constexpr std::uint16_t kStatusKeyNotExist = 0x701;
+inline constexpr std::uint16_t kStatusOutOfCreateSize = 0x712;
+inline constexpr std::uint16_t kStatusIoTimeout = 0x716;
+inline constexpr std::uint16_t kStatusKeyAlreadyExisted = 0x723;
 inline constexpr std::uint16_t kStatusResourceBusy = 0x731;
+inline constexpr std::uint16_t kStatusCheckResultBuffer = 0x732;
+inline constexpr std::uint16_t kStatusValueNotIntegrity = 0x733;
 
 // Per key result values. A batch entry reports one of these in four bits.
 inline constexpr std::uint8_t kBatchEntryOk = 0x0;
@@ -111,5 +118,6 @@ inline constexpr std::uint8_t kBatchEntryRetryAdvised = 0x1;
 inline constexpr std::uint8_t kBatchEntryRetryNotAdvised = 0x2;
 inline constexpr std::uint8_t kBatchEntryKeyNotFound = 0x3;
 inline constexpr std::uint8_t kBatchEntryDataNotExist = 0x4;
+inline constexpr std::uint8_t kBatchEntryNotIntegrity = 0x5;
 
 }  // namespace sim::io

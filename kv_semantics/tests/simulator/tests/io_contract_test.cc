@@ -396,6 +396,38 @@ TEST(IoContract, KeepAliveRefusesWhatProductionRefuses)
     ExpectBothRefuse(longer, "a grid longer than one SQE");
 }
 
+Dwords BatchGrid(Opcode opcode, std::uint16_t count)
+{
+    Dwords grid(kSqeDwords + static_cast<std::size_t>(count) * kBatchEntryDwords, 0);
+    grid[0] = (0x2222U << 16) | (kFixedBits << 14) | static_cast<std::uint32_t>(opcode);
+    grid[8] = count * static_cast<std::uint32_t>(kBatchEntryBytes);
+    grid[9] = kDptrBatch << 24;
+    grid[10] = count;
+    return grid;
+}
+
+Dwords KeyListGrid(Opcode opcode, std::uint16_t count)
+{
+    Dwords grid(kSqeDwords + static_cast<std::size_t>(count) * kKeyEntryDwords, 0);
+    grid[0] = (0x4321U << 16) | (kFixedBits << 14) | static_cast<std::uint32_t>(opcode);
+    grid[8] = count * static_cast<std::uint32_t>(kKeyEntryBytes);
+    grid[9] = kDptrBatch << 24;
+    grid[10] = count;
+    return grid;
+}
+
+TEST(IoContract, BatchNumberOutOfRangeIsRefusedByBoth)
+{
+    const auto batch = BatchGrid(Opcode::kBatchStore, kMaxBatchNumber + 1);
+    ExpectBothRefuse(batch, "batch store with 111 entries");
+
+    const auto del = KeyListGrid(Opcode::kDelete, kMaxDeleteBatchNumber + 1);
+    ExpectBothRefuse(del, "delete with 255 keys");
+
+    const auto exist = KeyListGrid(Opcode::kExist, kMaxExistBatchNumber + 1);
+    ExpectBothRefuse(exist, "exist with 257 keys");
+}
+
 TEST(IoContract, NamespaceIdMatchesKeyResolver)
 {
     const auto resolver = kv::CreateDefaultKeyResolver(kv::KeyResolutionConfig{}, 0);

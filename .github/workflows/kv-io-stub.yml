@@ -6,7 +6,7 @@ name: KV IO Stub Core
 
 on:
   push:
-    branches: [ci/kv-agent-io-stub]
+    branches: [ci/kv-agent-io-stub, ci/kv-io-sim-no-client]
     paths:
       - '.github/workflows/kv-io-stub.yml'
       - 'kv_semantics/tests/simulator/**'

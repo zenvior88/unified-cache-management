@@ -384,7 +384,7 @@ TEST(IoWire, KeepAliveCompletionHasNoResultBuffer)
 TEST(IoWire, DecodeRejectsShortHeader)
 {
     std::vector<std::uint32_t> data(kSqeDwords - 1, 0);
-    EXPECT_THROW(DecodeSqe(data.data(), data.size()), std::invalid_argument);
+    EXPECT_THROW(DecodeSqe(data.data(), data.size()), InvalidField);
 }
 
 TEST(IoWire, DecodeRejectsShortKeyList)
@@ -401,11 +401,78 @@ TEST(IoWire, DecodeRejectsShortBatch)
                  std::invalid_argument);
 }
 
+Dwords BatchGrid(Opcode opcode, std::uint16_t count)
+{
+    Dwords grid(kSqeDwords + static_cast<std::size_t>(count) * kBatchEntryDwords, 0);
+    grid[0] = (0x2222U << 16) | (kFixedBits << 14) | static_cast<std::uint32_t>(opcode);
+    grid[8] = count * static_cast<std::uint32_t>(kBatchEntryBytes);
+    grid[9] = kDptrBatch << 24;
+    grid[10] = count;
+    return grid;
+}
+
+Dwords KeyListGrid(Opcode opcode, std::uint16_t count)
+{
+    Dwords grid(kSqeDwords + static_cast<std::size_t>(count) * kKeyEntryDwords, 0);
+    grid[0] = (0x4321U << 16) | (kFixedBits << 14) | static_cast<std::uint32_t>(opcode);
+    grid[8] = count * static_cast<std::uint32_t>(kKeyEntryBytes);
+    grid[9] = kDptrBatch << 24;
+    grid[10] = count;
+    return grid;
+}
+
+TEST(IoWire, BatchNumberStaysInRange)
+{
+    for (const auto opcode : {Opcode::kBatchStore, Opcode::kBatchRetrieve}) {
+        const auto over = BatchGrid(opcode, kMaxBatchNumber + 1);
+        EXPECT_THROW(DecodeSqe(over.data(), over.size()), std::invalid_argument);
+        const auto empty = BatchGrid(opcode, 0);
+        EXPECT_THROW(DecodeSqe(empty.data(), empty.size()), std::invalid_argument);
+        const auto atLimit = BatchGrid(opcode, kMaxBatchNumber);
+        EXPECT_NO_THROW(DecodeSqe(atLimit.data(), atLimit.size()));
+    }
+    for (const auto opcode : {Opcode::kDelete, Opcode::kExist}) {
+        const auto limit = opcode == Opcode::kDelete ? kMaxDeleteBatchNumber : kMaxExistBatchNumber;
+        const auto over = KeyListGrid(opcode, limit + 1);
+        EXPECT_THROW(DecodeSqe(over.data(), over.size()), std::invalid_argument);
+        const auto empty = KeyListGrid(opcode, 0);
+        EXPECT_THROW(DecodeSqe(empty.data(), empty.size()), std::invalid_argument);
+        const auto atLimit = KeyListGrid(opcode, limit);
+        EXPECT_NO_THROW(DecodeSqe(atLimit.data(), atLimit.size()));
+    }
+}
+
+TEST(IoWire, EncodeRejectsBatchNumberOutOfRange)
+{
+    auto batch = MakeBatch(Opcode::kBatchStore, false);
+    batch.entries.assign(kMaxBatchNumber + 1, batch.entries.front());
+    EXPECT_THROW(EncodeSqe(batch), std::invalid_argument);
+
+    auto del = MakeKeyList(Opcode::kDelete, false);
+    del.keys.assign(kMaxDeleteBatchNumber + 1, del.keys.front());
+    EXPECT_THROW(EncodeSqe(del), std::invalid_argument);
+
+    auto exist = MakeKeyList(Opcode::kExist, false);
+    exist.keys.clear();
+    EXPECT_THROW(EncodeSqe(exist), std::invalid_argument);
+}
+
+TEST(IoWire, DecodeRejectsAZeroLengthTransfer)
+{
+    auto single = EncodeSqe(MakeSingle(Opcode::kStore));
+    single[8] &= ~0xFFFFFFU;
+    EXPECT_THROW(DecodeSqe(single.data(), single.size()), InvalidField);
+
+    auto batch = EncodeSqe(MakeBatch(Opcode::kBatchStore, false));
+    batch[kSqeDwords + 7] &= ~0xFFFFFFU;
+    EXPECT_THROW(DecodeSqe(batch.data(), batch.size()), InvalidField);
+}
+
 TEST(IoWire, DecodeRejectsUnknownOpcode)
 {
     auto encoded = EncodeSqe(MakeSingle(Opcode::kStore));
     encoded[0] = (encoded[0] & ~0xFFU) | 0x7FU;
-    EXPECT_THROW(DecodeSqe(encoded.data(), encoded.size()), std::invalid_argument);
+    EXPECT_THROW(DecodeSqe(encoded.data(), encoded.size()), UnsupportedOpcode);
 }
 
 TEST(IoWire, EncodeRejectsKeyListForSingleEntryOpcode)

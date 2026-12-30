@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 #include "IoTypes.h"
 
@@ -51,6 +52,8 @@ inline constexpr std::size_t kSingleKeyDword = 12;
 inline constexpr std::size_t kBatchEntryDwords = 9;
 inline constexpr std::size_t kBatchEntryBytes = kBatchEntryDwords * sizeof(std::uint32_t);
 inline constexpr std::uint16_t kMaxBatchNumber = 110;
+inline constexpr std::uint16_t kMaxDeleteBatchNumber = 254;
+inline constexpr std::uint16_t kMaxExistBatchNumber = 256;
 inline constexpr std::uint32_t kFixedBits = 0x1;
 inline constexpr std::uint32_t kDptrStandard = 0x40;
 inline constexpr std::uint32_t kDptrBatch = 0x1;
@@ -98,7 +101,14 @@ struct Sqe {
     BatchEntryList entries;
 };
 
-// Malformed input and unsupported opcodes raise std::invalid_argument.
+struct UnsupportedOpcode : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
+struct InvalidField : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords);
 Dwords EncodeSqe(const Sqe& sqe);
 

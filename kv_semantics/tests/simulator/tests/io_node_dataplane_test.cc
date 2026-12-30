@@ -488,6 +488,19 @@ TEST_F(DeviceIoTest, AMalformedKeepAliveIsRefused)
     EXPECT_TRUE(device.Requests().empty());
 }
 
+TEST_F(DeviceIoTest, AnUnsupportedOpcodeIsRefused)
+{
+    io::IoFrame frame = tests::KeepAliveFrame(device.Id(), 9);
+    frame.sqe[0] = (frame.sqe[0] & ~0xFFU) | 0x7FU;
+
+    const auto answer = channel.Exchange(frame);
+    ASSERT_TRUE(answer.has_value());
+    const auto completion = tests::Completion(*answer, io::Opcode::kKeepAlive);
+    EXPECT_EQ(completion.cid, 9);
+    EXPECT_EQ(completion.status, io::kStatusInvalidCommandOpcode);
+    EXPECT_TRUE(device.Requests().empty());
+}
+
 TEST_F(DeviceIoTest, ARequestTheDeviceCannotDecodeIsRefused)
 {
     io::IoFrame frame;

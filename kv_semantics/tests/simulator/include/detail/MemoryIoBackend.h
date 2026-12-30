@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -59,6 +60,7 @@ public:
     using NodeTable = std::map<std::string, std::uint32_t>;
 
     explicit MemoryIoBackend(NodeTable nodes);
+    MemoryIoBackend(NodeTable nodes, std::unique_ptr<IoStore> store);
 
     Handle Connect(const Endpoint& endpoint) override;
     void Disconnect(const HandleList& handles) override;
@@ -101,9 +103,9 @@ public:
 
     // The store itself. Every request mutates it under the lock of this
     // backend, so a direct reader must not run while requests are in flight.
-    const IoStore& Store() const { return store_; }
+    const IoStore& Store() const { return *store_; }
     // Direct access for preloading content without going through the protocol.
-    IoStore& MutableStore() { return store_; }
+    IoStore& MutableStore() { return *store_; }
 
 private:
     struct Connection {
@@ -129,7 +131,7 @@ private:
     std::map<Opcode, std::uint8_t> forcedEntryResults_;
     std::map<Handle, Connection> connections_;
     Handle nextHandle_{1};
-    IoStore store_;
+    std::unique_ptr<IoStore> store_;
     bool dropCompletions_{false};
     std::chrono::milliseconds delay_{0};
     std::uint64_t sequence_{0};

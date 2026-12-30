@@ -42,7 +42,7 @@ Opcode DecodeOpcode(std::uint32_t raw)
         case 0xF4: return Opcode::kKeepAlive;
         default: break;
     }
-    throw std::invalid_argument("unsupported KV opcode " + std::to_string(raw & 0xFF));
+    throw UnsupportedOpcode("unsupported KV opcode " + std::to_string(raw & 0xFF));
 }
 
 // Bits 8-12 and 14-15 of the command dword: a KeepAlive leaves all of them
@@ -56,10 +56,10 @@ constexpr std::uint32_t kKeepAliveReservedCommandBits = 0xDF00U;
 void VerifyKeepAliveReply(bool replyByWrite, std::uint64_t address, std::uint32_t mrKey)
 {
     if (replyByWrite && (address == 0 || mrKey == 0)) {
-        throw std::invalid_argument("KeepAlive: a reply by write needs a response address and key");
+        throw InvalidField("KeepAlive: a reply by write needs a response address and key");
     }
     if (!replyByWrite && (address != 0 || mrKey != 0)) {
-        throw std::invalid_argument("KeepAlive: a posted reply keeps the response fields zero");
+        throw InvalidField("KeepAlive: a posted reply keeps the response fields zero");
     }
 }
 
@@ -78,6 +78,24 @@ bool CarriesBitResults(Opcode opcode)
 bool CarriesNibbleResults(Opcode opcode)
 {
     return opcode == Opcode::kBatchStore || opcode == Opcode::kBatchRetrieve;
+}
+
+std::uint16_t BatchLimit(Opcode opcode)
+{
+    switch (opcode) {
+        case Opcode::kBatchStore:
+        case Opcode::kBatchRetrieve: return kMaxBatchNumber;
+        case Opcode::kDelete: return kMaxDeleteBatchNumber;
+        case Opcode::kExist: return kMaxExistBatchNumber;
+        default: throw InvalidField("not a batch opcode");
+    }
+}
+
+void VerifyBatchNumber(Opcode opcode, std::size_t count)
+{
+    if (count == 0 || count > BatchLimit(opcode)) {
+        throw InvalidField("batch number out of range");
+    }
 }
 
 Key ReadKey(const std::uint32_t* entry)
@@ -114,7 +132,7 @@ void WriteDtypeAndDspec(std::uint32_t* data, const Sqe& sqe)
 
 Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
 {
-    if (data == nullptr || dwords < kSqeDwords) throw std::invalid_argument("short SQE");
+    if (data == nullptr || dwords < kSqeDwords) throw InvalidField("short SQE");
 
     Sqe sqe;
     sqe.cid = static_cast<std::uint16_t>(data[0] >> 16);
@@ -131,19 +149,19 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
         // refuses one that carries anything else instead of answering it. The
         // checks are the ones KvKeepAliveProtocol::VerifyPackedBuffer makes.
         if (dwords != kSqeDwords) {
-            throw std::invalid_argument("KeepAlive: an SQE is exactly " +
-                                        std::to_string(kSqeDwords) + " dwords");
+            throw InvalidField("KeepAlive: an SQE is exactly " + std::to_string(kSqeDwords) +
+                               " dwords");
         }
         if ((data[0] & kKeepAliveReservedCommandBits) != 0) {
-            throw std::invalid_argument("KeepAlive: reserved bits non-zero in dword 0");
+            throw InvalidField("KeepAlive: reserved bits non-zero in dword 0");
         }
         if (data[1] != 0 || data[2] != 0) {
-            throw std::invalid_argument("KeepAlive: reserved dwords 1-2 non-zero");
+            throw InvalidField("KeepAlive: reserved dwords 1-2 non-zero");
         }
         for (std::size_t index = 6; index < kSqeDwords; ++index) {
             if (data[index] != 0) {
-                throw std::invalid_argument("KeepAlive: reserved dword " + std::to_string(index) +
-                                            " non-zero");
+                throw InvalidField("KeepAlive: reserved dword " + std::to_string(index) +
+                                   " non-zero");
             }
         }
         VerifyKeepAliveReply(sqe.replyByWrite, sqe.responseAddress, sqe.responseMrKey);
@@ -154,6 +172,7 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
 
     if (CarriesEntries(sqe.opcode)) {
         sqe.batchNumber = static_cast<std::uint16_t>(data[10] & 0xFFFF);
+        VerifyBatchNumber(sqe.opcode, sqe.batchNumber);
         sqe.lr = (data[11] >> 31) != 0;
         if (sqe.opcode == Opcode::kBatchStore) {
             sqe.dtype = static_cast<std::uint8_t>((data[2] >> 13) & 0x7);
@@ -161,7 +180,7 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
         }
         const std::size_t needed =
             kSqeDwords + static_cast<std::size_t>(sqe.batchNumber) * kBatchEntryDwords;
-        if (dwords < needed) throw std::invalid_argument("short SQE batch entries");
+        if (dwords < needed) throw InvalidField("short SQE batch entries");
         for (std::uint16_t index = 0; index < sqe.batchNumber; ++index) {
             const std::uint32_t* entry =
                 data + kSqeDwords + static_cast<std::size_t>(index) * kBatchEntryDwords;
@@ -171,6 +190,7 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
             decoded.bufferAddress = ReadAddress(entry, 5);
             decoded.bufferMrKey = ((entry[8] & 0xFFFFFF) << 8) | (entry[7] >> 24);
             decoded.length = entry[7] & 0xFFFFFF;
+            if (decoded.length == 0) { throw InvalidField("batch entry length is zero"); }
             sqe.entries.push_back(decoded);
         }
         return sqe;
@@ -178,10 +198,11 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
 
     if (CarriesKeyList(sqe.opcode)) {
         sqe.batchNumber = static_cast<std::uint16_t>(data[10] & 0xFFFF);
+        VerifyBatchNumber(sqe.opcode, sqe.batchNumber);
         sqe.sc = sqe.opcode == Opcode::kExist && ((data[10] >> 16) & 0x1) != 0;
         const std::size_t needed =
             kSqeDwords + static_cast<std::size_t>(sqe.batchNumber) * kKeyEntryDwords;
-        if (dwords < needed) throw std::invalid_argument("short SQE key list");
+        if (dwords < needed) throw InvalidField("short SQE key list");
         for (std::uint16_t index = 0; index < sqe.batchNumber; ++index) {
             sqe.keys.push_back(
                 ReadKey(data + kSqeDwords + static_cast<std::size_t>(index) * kKeyEntryDwords));
@@ -196,6 +217,7 @@ Sqe DecodeSqe(const std::uint32_t* data, std::size_t dwords)
     sqe.bufferAddress = ReadAddress(data, 6);
     sqe.bufferMrKey = ((data[9] & 0xFFFFFF) << 8) | (data[8] >> 24);
     sqe.bufferLength = data[8] & 0xFFFFFF;
+    if (sqe.bufferLength == 0) { throw InvalidField("buffer length is zero"); }
     sqe.offset = data[10];
     sqe.lr = (data[11] >> 31) != 0;
     sqe.length = data[11] & 0xFFFFFF;
@@ -212,7 +234,7 @@ Dwords EncodeSqe(const Sqe& sqe)
         // namespace, no key and no buffer. The fields a KeepAlive does not use
         // are left out the way the production packer leaves them out.
         if (!sqe.keys.empty() || !sqe.entries.empty()) {
-            throw std::invalid_argument("KeepAlive carries no keys and no entries");
+            throw InvalidField("KeepAlive carries no keys and no entries");
         }
         VerifyKeepAliveReply(sqe.replyByWrite, sqe.responseAddress, sqe.responseMrKey);
         out[0] =
@@ -231,6 +253,7 @@ Dwords EncodeSqe(const Sqe& sqe)
 
     if (CarriesEntries(sqe.opcode)) {
         if (sqe.replyByWrite) { out[0] |= (1U << 13); }
+        VerifyBatchNumber(sqe.opcode, sqe.entries.size());
         const auto count = static_cast<std::uint16_t>(sqe.entries.size());
         if (sqe.opcode == Opcode::kBatchStore) { WriteDtypeAndDspec(out.data(), sqe); }
         out[8] = count * static_cast<std::uint32_t>(kBatchEntryBytes);
@@ -252,6 +275,7 @@ Dwords EncodeSqe(const Sqe& sqe)
 
     if (CarriesKeyList(sqe.opcode)) {
         if (sqe.replyByWrite) { out[0] |= (1U << 13); }
+        VerifyBatchNumber(sqe.opcode, sqe.keys.size());
         const auto count = static_cast<std::uint16_t>(sqe.keys.size());
         out[8] = count * static_cast<std::uint32_t>(kKeyEntryBytes);
         out[9] = kDptrBatch << 24;
@@ -263,7 +287,7 @@ Dwords EncodeSqe(const Sqe& sqe)
         return out;
     }
 
-    if (sqe.keys.size() != 1) throw std::invalid_argument("single key expected");
+    if (sqe.keys.size() != 1) throw InvalidField("single key expected");
     if (sqe.opcode == Opcode::kStore) { WriteDtypeAndDspec(out.data(), sqe); }
     WriteAddress(out.data(), 6, sqe.bufferAddress);
     out[8] = ((sqe.bufferMrKey & 0xFF) << 24) | (sqe.bufferLength & 0xFFFFFF);
@@ -276,7 +300,7 @@ Dwords EncodeSqe(const Sqe& sqe)
 
 void PublishCqe(std::uint32_t* flagBuffer, const Cqe& cqe)
 {
-    if (flagBuffer == nullptr) throw std::invalid_argument("null flag buffer");
+    if (flagBuffer == nullptr) throw InvalidField("null flag buffer");
     flagBuffer[0] = cqe.head[0];
     flagBuffer[1] = cqe.head[1];
     flagBuffer[2] = cqe.head[2];
@@ -290,7 +314,7 @@ void PublishCqe(std::uint32_t* flagBuffer, const Cqe& cqe)
 
 CqeView DecodeCqe(const std::uint32_t* data, Opcode opcode, std::uint16_t batchNumber)
 {
-    if (data == nullptr) throw std::invalid_argument("null completion");
+    if (data == nullptr) throw InvalidField("null completion");
     CqeView view;
     view.cid = static_cast<std::uint16_t>(data[3] & 0xFFFF);
     view.status = static_cast<std::uint16_t>((data[3] >> 17) & 0x7FFF);
@@ -376,10 +400,10 @@ Bytes EncodeFrame(const IoFrame& frame)
 IoFrame DecodeFrame(const std::uint8_t* data, std::size_t size)
 {
     if (data == nullptr || size < kFrameHeaderBytes) {
-        throw std::invalid_argument("frame is shorter than its header");
+        throw InvalidField("frame is shorter than its header");
     }
     for (std::size_t index = 0; index < 4; ++index) {
-        if (data[index] != kMagic[index]) { throw std::invalid_argument("frame magic mismatch"); }
+        if (data[index] != kMagic[index]) { throw InvalidField("frame magic mismatch"); }
     }
     IoFrame frame;
     frame.nodeId = GetU32(data + 4);
@@ -391,7 +415,7 @@ IoFrame DecodeFrame(const std::uint8_t* data, std::size_t size)
     const std::size_t expected = kFrameHeaderBytes + segmentBytes +
                                  static_cast<std::size_t>(dwords) * 4 +
                                  static_cast<std::size_t>(bytes);
-    if (size != expected) { throw std::invalid_argument("frame length does not match its header"); }
+    if (size != expected) { throw InvalidField("frame length does not match its header"); }
 
     const std::uint8_t* cursor = data + kFrameHeaderBytes;
     frame.segments.reserve(segmentCount);
