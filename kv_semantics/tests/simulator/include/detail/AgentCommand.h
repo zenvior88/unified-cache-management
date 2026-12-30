@@ -27,6 +27,9 @@
 
 namespace sim::detail::cmd {
 
+// The key of the operation name, used as a nlohmann object key: it stays a
+// character array, because an object key has to convert to std::string
+// implicitly and a std::string_view does not.
 inline constexpr char Op[] = "op";
 
 inline constexpr std::string_view StopHeartbeat = "pause";

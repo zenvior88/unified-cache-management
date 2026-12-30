@@ -31,7 +31,7 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include "detail/IoData.h"
+#include "IoData.h"
 #include "detail/MemoryIoBackend.h"
 
 namespace {

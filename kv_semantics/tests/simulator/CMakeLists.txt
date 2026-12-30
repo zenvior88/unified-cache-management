@@ -39,9 +39,18 @@ function(add_agent_process target source)
 endfunction()
 
 add_agent_process(kv-osd-agent-worker src/OSDAgentWorker.cc)
+add_library(kv_io_stub STATIC
+    src/detail/IoWire.cc
+    src/detail/IoStore.cc
+    src/detail/IoData.cc
+    src/detail/MemoryIoBackend.cc)
+target_include_directories(kv_io_stub PUBLIC include)
+add_library(kv_io_control STATIC src/detail/WorkerControl.cc)
+target_include_directories(kv_io_control PUBLIC include)
+target_link_libraries(kv_io_control PUBLIC kv_io_stub nlohmann_json::nlohmann_json)
 add_library(kv_cluster_simulator STATIC src/KVCluster.cc src/KVNode.cc src/KVDataPlane.cc src/KVNetworkFault.cc src/CephAdminAdapter.cc)
 target_include_directories(kv_cluster_simulator PUBLIC include)
-target_link_libraries(kv_cluster_simulator PRIVATE kv_process)
+target_link_libraries(kv_cluster_simulator PRIVATE kv_process kv_io_control)
 add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
 
 include(CTest)
@@ -69,16 +78,31 @@ if(BUILD_TESTING)
     set(KV_DATAPLANE_KV_CLIENT_LIB "" CACHE FILEPATH
         "Prebuilt libkv_client for the data-plane smoke test")
     set(KV_SEMANTICS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-    if(KV_DATAPLANE_STUB)
-        # Self-contained: the core depends on the standard library only, so it
-        # builds without the Agent library and without a Ceph image.
-        add_library(kv_io_stub STATIC
-            src/detail/IoWire.cc
-            src/detail/IoStore.cc
-            src/detail/IoData.cc
-            src/detail/MemoryIoBackend.cc)
-        target_include_directories(kv_io_stub PUBLIC include)
 
+    # What a translation unit needs to compile against the production client and
+    # the simulator IO layer: the include directories, without the prebuilt
+    # client library. The adapter and the compile check of the data-plane agent
+    # test both take them from here, so the list exists once.
+    add_library(kv_dataplane_headers INTERFACE)
+    target_include_directories(kv_dataplane_headers INTERFACE
+        include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${KV_SEMANTICS_ROOT}/include
+        ${KV_SEMANTICS_ROOT}/metrics/include
+        ${KV_SEMANTICS_ROOT}/src
+        ${KV_SEMANTICS_ROOT}/src/client
+        ${KV_SEMANTICS_ROOT}/src/client/task
+        ${KV_SEMANTICS_ROOT}/src/client/utils
+        ${KV_SEMANTICS_ROOT}/src/client/view
+        ${KV_SEMANTICS_ROOT}/src/common
+        ${KV_SEMANTICS_ROOT}/src/common/ds
+        ${KV_SEMANTICS_ROOT}/src/common/logger
+        ${KV_SEMANTICS_ROOT}/src/common/runtime
+        ${KV_SEMANTICS_ROOT}/src/common/utils
+        ${KV_SEMANTICS_ROOT}/src/trans
+        ${KV_SEMANTICS_ROOT}/src/trans/utils
+        ${KV_SEMANTICS_ROOT}/src/trans_provider)
+    if(KV_DATAPLANE_STUB)
         # One io test target: what it is built from, what it links, what has to
         # exist before it, and the ctest labels and timeout it runs with.
         function(add_io_test target)
@@ -128,7 +152,7 @@ if(BUILD_TESTING)
         # starts it and talks to both channels. They live outside the core,
         # because they need POSIX sockets and JSON.
         add_executable(kv-memory-io-backend-worker src/MemoryIoBackendWorker.cc)
-        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_stub kv_process)
+        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_control kv_process)
 
         # The data plane as an execution body of a node: the node identity it
         # shares, its own lifecycle, and the two failure levels.
@@ -139,31 +163,15 @@ if(BUILD_TESTING)
             DEPENDS kv-memory-io-backend-worker simulator_fake_agent
             LABELS io-stub TIMEOUT 120)
 
+        add_library(io_provider STATIC
+            adapter/StubTransProvider.cc
+            adapter/SocketTransProvider.cc)
+        target_link_libraries(io_provider PUBLIC kv_dataplane_headers kv_io_stub)
+
         # Optional end-to-end checks through the production client.
         if(KV_DATAPLANE_ADAPTER AND KV_DATAPLANE_KV_CLIENT_LIB)
-            add_library(io_adapter STATIC
-                adapter/StubTransProvider.cc
-                adapter/SocketTransProvider.cc
-                tests/client_io.cc)
-            target_include_directories(io_adapter PUBLIC
-                include
-                ${CMAKE_CURRENT_SOURCE_DIR}
-                ${KV_SEMANTICS_ROOT}/include
-                ${KV_SEMANTICS_ROOT}/metrics/include
-                ${KV_SEMANTICS_ROOT}/src
-                ${KV_SEMANTICS_ROOT}/src/client
-                ${KV_SEMANTICS_ROOT}/src/client/task
-                ${KV_SEMANTICS_ROOT}/src/client/utils
-                ${KV_SEMANTICS_ROOT}/src/client/view
-                ${KV_SEMANTICS_ROOT}/src/common
-                ${KV_SEMANTICS_ROOT}/src/common/ds
-                ${KV_SEMANTICS_ROOT}/src/common/logger
-                ${KV_SEMANTICS_ROOT}/src/common/runtime
-                ${KV_SEMANTICS_ROOT}/src/common/utils
-                ${KV_SEMANTICS_ROOT}/src/trans
-                ${KV_SEMANTICS_ROOT}/src/trans/utils
-                ${KV_SEMANTICS_ROOT}/src/trans_provider)
-            target_link_libraries(io_adapter PUBLIC kv_io_stub
+            add_library(io_adapter STATIC tests/client_io.cc)
+            target_link_libraries(io_adapter PUBLIC io_provider kv_dataplane_headers
                 "${KV_DATAPLANE_KV_CLIENT_LIB}")
             add_io_test(io_namespace_tests
                 SOURCES tests/io_namespace_test.cc

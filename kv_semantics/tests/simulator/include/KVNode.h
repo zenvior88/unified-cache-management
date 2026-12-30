@@ -29,7 +29,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include "detail/MemoryIoBackend.h"
+#include "IoTypes.h"
 
 namespace sim {
 

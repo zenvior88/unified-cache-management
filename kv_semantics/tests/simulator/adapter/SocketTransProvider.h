@@ -30,9 +30,9 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include "IoWire.h"
 #include "IoWorker.h"
 #include "MemoryRegistry.h"
-#include "detail/IoWire.h"
 #include "trans_provider.h"
 
 namespace sim::adapter {

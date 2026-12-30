@@ -27,17 +27,19 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <unistd.h>
+#include "detail/Process.h"
 
 namespace sim {
 
 std::string KVNetworkFault::RunNft(const std::string& command) const
 {
-    detail::Process nft(directory.path, "nft", {"nft", "-j", command}, 1);
+    detail::Process nft(directory->path, "nft", {"nft", "-j", command}, 1);
     try {
         return nft.output(5);
     } catch (...) {
-        std::ifstream log(directory.path / "nft.log");
+        std::ifstream log(directory->path / "nft.log");
         std::cerr << "nft failed: " << command << std::endl;
         if (log.peek() != EOF) std::cerr << log.rdbuf();
         throw;
@@ -45,7 +47,8 @@ std::string KVNetworkFault::RunNft(const std::string& command) const
 }
 
 KVNetworkFault::KVNetworkFault(const KVNode& node, Mode mode)
-    : table("kv_fault_" + std::to_string(getpid()) + "_" + std::to_string(node.Id()))
+    : directory(std::make_unique<detail::Directory>()),
+      table("kv_fault_" + std::to_string(getpid()) + "_" + std::to_string(node.Id()))
 {
     auto monitor_ip = std::getenv("KV_MON_IP");
     in_addr monitor_address{};

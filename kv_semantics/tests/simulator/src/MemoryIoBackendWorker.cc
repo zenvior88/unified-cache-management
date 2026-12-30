@@ -75,9 +75,9 @@
 #include <utility>
 #include <vector>
 #include "IoBackend.h"
+#include "IoData.h"
+#include "IoWire.h"
 #include "IoWorker.h"
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
 #include "detail/MemoryIoBackend.h"
 #include "detail/Process.h"
 #include "detail/WorkerControl.h"

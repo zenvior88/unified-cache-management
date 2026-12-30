@@ -23,11 +23,14 @@
  * */
 
 #pragma once
+#include <memory>
 #include <string>
 #include "KVNode.h"
-#include "detail/Process.h"
 
 namespace sim {
+namespace detail {
+struct Directory;
+}
 
 // Only for an isolated test network namespace with nft and NET_ADMIN.
 class KVNetworkFault {
@@ -42,7 +45,7 @@ public:
 
 private:
     std::string RunNft(const std::string& command) const;
-    detail::Directory directory;
+    std::unique_ptr<detail::Directory> directory;
     std::string table;
 };
 

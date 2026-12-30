@@ -29,21 +29,27 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include "IoBackend.h"
 #include "KVNode.h"
-#include "detail/MemoryIoBackend.h"
 #include "kv_client.h"
 
 namespace sim::tests {
 
-// Transport settings are not a view. The live M800 client supplies the addresses
-// from Ceph; only offline tests below use a static list of device endpoints.
+// The three ways a test gets a production client. Every storage enclosure takes
+// its view from Ceph, so that is not what tells these apart: what differs is
+// who hands the client its endpoints and namespace membership, and which
+// transport carries the requests.
 kv::TransportConfig DeviceTransport(kv::NodeId id);
-std::unique_ptr<kv::KvClient> OpenCephClient(const kv::KvClientConfig& config);
-
-std::unique_ptr<kv::KvClient> OpenOfflineSocketClient(
+// Endpoints and membership come from the view provider named in the config,
+// never from the test. The requests still travel over the socket transport to
+// the data-plane process of every node the view names.
+std::unique_ptr<kv::KvClient> CreateLiveViewClient(const kv::KvClientConfig& config);
+// A static endpoint list, over the socket transport to the node processes.
+std::unique_ptr<kv::KvClient> CreateNodeProcessClient(
     const EndpointList& nodes, kv::InferenceEngine engine = kv::InferenceEngine::GENERIC);
-std::unique_ptr<kv::KvClient> OpenOfflineMemoryClient(const EndpointList& nodes,
-                                                      io::BackendPtr storage);
+// A static endpoint list, through the stub provider to the in-process device.
+std::unique_ptr<kv::KvClient> CreateInProcessClient(const EndpointList& nodes,
+                                                    io::BackendPtr storage);
 
 using StringKeys = std::vector<std::string>;
 using ValueList = std::vector<io::Bytes>;

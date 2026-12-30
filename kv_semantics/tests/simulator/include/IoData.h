@@ -28,7 +28,7 @@
 #include <cstdint>
 #include <string_view>
 #include <vector>
-#include "detail/IoWire.h"
+#include "IoWire.h"
 
 namespace sim::io {
 

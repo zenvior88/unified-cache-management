@@ -27,11 +27,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
-#include "detail/IoWire.h"
+#include "IoWire.h"
 
 namespace sim::io {
 
@@ -83,5 +84,7 @@ public:
     // completion is dropped on purpose.
     virtual std::optional<Cqe> Submit(const IoRequest& request) = 0;
 };
+
+using BackendPtr = std::shared_ptr<IoBackend>;
 
 }  // namespace sim::io

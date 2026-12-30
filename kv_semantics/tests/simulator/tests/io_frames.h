@@ -37,9 +37,9 @@
 #include <unistd.h>
 #include <vector>
 #include "IoBackend.h"
+#include "IoData.h"
+#include "IoWire.h"
 #include "IoWorker.h"
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
 
 namespace sim::tests {
 

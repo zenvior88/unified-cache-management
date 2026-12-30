@@ -29,7 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "detail/IoData.h"
+#include "IoData.h"
 #include "detail/MemoryIoBackend.h"
 #include "tests/client_io.h"
 
@@ -62,7 +62,7 @@ protected:
 
 TEST_F(NamespaceTest, RoundTripThroughAServingNode)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     const io::Bytes value(kValueSize, 42);
     ASSERT_TRUE(ops.Put("images", "photo", value).ok());
@@ -79,7 +79,7 @@ TEST_F(NamespaceTest, RoundTripThroughAServingNode)
 
 TEST_F(NamespaceTest, OneClientCanWriteTheSameKeyToDifferentNamespaces)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     const io::Bytes image(kValueSize, 8);
     const io::Bytes video(kValueSize, 9);
@@ -106,7 +106,7 @@ TEST_F(NamespaceTest, OneClientCanWriteTheSameKeyToDifferentNamespaces)
 
 TEST_F(NamespaceTest, MissingKeysAreReported)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     const std::string key = "missing";
 
@@ -131,7 +131,7 @@ TEST_F(NamespaceTest, MissingKeysAreReported)
 
 TEST_F(NamespaceTest, MixedBatchReportsPerEntryStatus)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     ASSERT_TRUE(
         ops.PutBatch("images", {"a", "b"}, {io::Bytes(kValueSize, 1), io::Bytes(kValueSize, 2)})
@@ -149,7 +149,7 @@ TEST_F(NamespaceTest, MixedBatchReportsPerEntryStatus)
 
 TEST_F(NamespaceTest, LengthsOutsideASlotAreRefused)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     const std::string key = "size-check";
 
@@ -170,7 +170,7 @@ TEST_F(NamespaceTest, LengthsOutsideASlotAreRefused)
 
 TEST_F(NamespaceTest, ServingMismatchIsRecordedAsViolation)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
     const std::string key = "stale";
     const io::Bytes value(kValueSize, 3);
@@ -190,7 +190,7 @@ TEST_F(NamespaceTest, ServingMismatchIsRecordedAsViolation)
 
 TEST_F(NamespaceTest, DroppedCompletionsFailAndRecover)
 {
-    auto client = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto client = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo ops(*client);
 
     storage->SetDropCompletions(true);
@@ -200,7 +200,7 @@ TEST_F(NamespaceTest, DroppedCompletionsFailAndRecover)
 
     // A fresh client completes IO again once the storage side answers.
     storage->SetDropCompletions(false);
-    auto fresh = tests::OpenOfflineMemoryClient(nodes, storage);
+    auto fresh = tests::CreateInProcessClient(nodes, storage);
     tests::ClientIo recovered(*fresh);
     EXPECT_TRUE(recovered.Put("images", "new-key", io::Bytes(kValueSize, 2)).ok());
     EXPECT_TRUE(storage->Violations().empty());

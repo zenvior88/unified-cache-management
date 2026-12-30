@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include "IoTypes.h"
 
 namespace sim::io {
 
@@ -38,29 +39,10 @@ namespace sim::io {
 // dwords it occupies, and fields whose meaning is not documented in the
 // protocol keep their wire name. This file depends on the standard library
 // only, so the simulator stays independent of the production sources.
-enum class Opcode : std::uint8_t {
-    kStore = 0x1,
-    kRetrieve = 0x2,
-    kDelete = 0x8,
-    kExist = 0xC,
-    kBatchStore = 0x45,
-    kBatchRetrieve = 0x46,
-    kKeepAlive = 0xF4,
-};
-
-// KeepAlive is the probe of the data plane: it names no namespace, carries no
-// key and no buffer, and it is the one opcode whose dword 0 leaves the fixed
-// bits clear. Only the command dword and the reply target travel, so every
-// other dword of its SQE has to stay zero. Its reply target follows the rule of
-// every opcode that can reply by write: bit 13 set means the completion is
-// written to dwords 3-5, clear means it travels in the posted receive buffer
-// and dwords 3-5 stay zero.
-
 inline constexpr std::size_t kSqeDwords = 16;
 inline constexpr std::size_t kCqeDwords = 4;
-// A key is 8 bytes; a key entry occupies 4 dwords and its last 8 bytes are
-// reserved and must stay zero.
-inline constexpr std::size_t kKeyBytes = 8;
+// A key entry occupies 4 dwords and its last 8 bytes are reserved and must
+// stay zero.
 inline constexpr std::size_t kKeyEntryDwords = 4;
 inline constexpr std::size_t kKeyEntryBytes = kKeyEntryDwords * sizeof(std::uint32_t);
 // Store and Retrieve carry their key entry here, inside the header dwords.
@@ -73,12 +55,7 @@ inline constexpr std::uint32_t kFixedBits = 0x1;
 inline constexpr std::uint32_t kDptrStandard = 0x40;
 inline constexpr std::uint32_t kDptrBatch = 0x1;
 
-using Key = std::array<std::uint8_t, kKeyBytes>;
-
-// The buffers the codec moves around, and the lists a request carries.
-using Bytes = std::vector<std::uint8_t>;
 using Dwords = std::vector<std::uint32_t>;
-using KeyList = std::vector<Key>;
 
 // One entry of a batch request.
 struct BatchEntry {

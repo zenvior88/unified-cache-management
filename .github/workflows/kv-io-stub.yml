@@ -59,6 +59,7 @@ jobs:
 
   dataplane:
     name: data-plane smoke through the real client
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

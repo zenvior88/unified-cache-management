@@ -36,10 +36,10 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "IoData.h"
 #include "KVCluster.h"
 #include "KVDataPlane.h"
 #include "agent_control_plane_fixture.h"
-#include "detail/IoData.h"
 #include "kv_client_impl.h"
 #include "tests/client_io.h"
 
@@ -59,7 +59,7 @@ protected:
         for (const auto id : cluster->NodeIds()) { cluster->GetNode(id).Serve(names); }
     }
 
-    std::unique_ptr<kv::KvClient> OpenClient()
+    std::unique_ptr<kv::KvClient> CreateClient()
     {
         const char* conf = std::getenv("CEPH_CONF");
         if (!conf || !*conf) { throw std::runtime_error("missing isolated MON configuration"); }
@@ -81,7 +81,7 @@ protected:
         for (const auto& osd : admin->GetOsdStatus()) {
             settings.transportConfigs.push_back(tests::DeviceTransport(osd.id));
         }
-        return tests::OpenCephClient(settings);
+        return tests::CreateLiveViewClient(settings);
     }
 
     // Observe the production client's own published snapshot. The expected
@@ -134,7 +134,7 @@ protected:
 TEST_F(AgentDataPlaneTest, ViewDrivenRoundTrip)
 {
     StartPool(2, {"images", "videos"});
-    auto client = OpenClient();
+    auto client = CreateClient();
     WaitForView(*client, "images", {0, 1});
     WaitForView(*client, "videos", {0, 1});
     tests::ClientIo ops(*client);
@@ -155,7 +155,7 @@ TEST_F(AgentDataPlaneTest, ViewDrivenRoundTrip)
 TEST_F(AgentDataPlaneTest, MemberOutStopsReceivingRequests)
 {
     StartPool(4);
-    auto client = OpenClient();
+    auto client = CreateClient();
     WaitForView(*client, "images", {0, 1, 2, 3});
     tests::ClientIo ops(*client);
     const io::Bytes value(kValueSize, 42);

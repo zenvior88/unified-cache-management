@@ -53,8 +53,8 @@
 
 // The core headers: the wire format with the frames, and the base data with
 // the namespace id.
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
+#include "IoData.h"
+#include "IoWire.h"
 
 namespace sim::detail {
 
@@ -235,6 +235,9 @@ private:
 namespace iocmd {
 
 // Key of the operation name in a control request of the data-plane worker.
+// The key constants of this channel stay character arrays: they are used as
+// nlohmann object keys, and an object key has to convert to std::string
+// implicitly, which a std::string_view does not.
 inline constexpr char Op[] = "op";
 
 // The namespaces the node serves. A request for any other namespace is a

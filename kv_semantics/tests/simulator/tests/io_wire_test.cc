@@ -26,8 +26,8 @@
 #include <gtest/gtest.h>
 #include <stdexcept>
 #include <vector>
-#include "detail/IoData.h"
-#include "detail/IoWire.h"
+#include "IoData.h"
+#include "IoWire.h"
 
 namespace {
 using namespace sim::io;
