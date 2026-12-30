@@ -21,13 +21,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# Usage: run-kv-agent-integration.sh AGENT BUILD [functional|recovery|network|concurrency|all] [case regex]
+# Usage: run-kv-agent-integration.sh AGENT BUILD [functional|recovery|network|concurrency|scale|all] [case regex]
 set -euo pipefail
 agent=$(realpath "${1:-agent-build}")
 build=${2:-sim-build}
 suite=${3:-functional}
 if [[ ${KV_NETWORK_FAULTS:-0} == 1 && $# -lt 3 ]]; then suite=network; fi
+options=()
 case "$suite" in
+    scale) label="^scale$"; options=(-V) ;;
     functional|recovery|network|concurrency) label="^$suite$" ;;
     all) label='^agent$' ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
@@ -42,4 +44,4 @@ if [[ "$results" != "$build" ]]; then
     cp "$build/CTestTestfile.cmake" "$results/"
 fi
 ctest --test-dir "$results" --no-tests=error --output-on-failure \
-    -L "$label" -R "${4:-.*}"
+    "${options[@]}" -L "$label" -R "${4:-.*}"

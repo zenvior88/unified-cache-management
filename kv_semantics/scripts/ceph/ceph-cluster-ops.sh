@@ -37,6 +37,7 @@ case "$action" in
         ;;
     out) mon osd out "$1" ;;
     in) mon osd in "$@" ;;
+    crush) mon osd crush dump -f json ;;
     dump) mon osd dump -f json ;;
     *) exit 2 ;;
 esac

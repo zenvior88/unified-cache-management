@@ -77,6 +77,11 @@ public:
                     const std::vector<std::string>& namespaces);
     void DeletePool(std::string_view name);
 
+    // Apply the configured resources without changing node membership.
+    void SetPoolActive(std::string_view name, bool active);
+    void SetNamespacesActive(std::string_view name, bool active);
+    std::string PoolName(std::string_view name) const { return prefix + std::string(name); }
+
 private:
     friend class KVCluster;
     KVGroup(KVCluster& owner, size_t index)
@@ -88,8 +93,10 @@ private:
         std::set<std::string> namespaces;
         std::vector<int> node_ids;
         bool active = false;
+        bool namespacesActive = false;
     };
 
+    detail::Process& Manager(const Pool& pool) const;
     void Activate();
 
     KVCluster& cluster;
@@ -120,9 +127,6 @@ private:
     friend class KVGroup;
     friend class KVNode;
     detail::CephAdminAdapter& Admin();
-    detail::Process& Manager() const;
-    void PoolCommand(std::string_view action, std::string_view pool, const std::vector<int>& ids);
-    void NamespaceCommand(std::string_view action, std::string_view pool, std::string_view ns);
     KVClusterConfig config;
     std::unique_ptr<detail::Directory> directory;
     std::unique_ptr<detail::CephAdminAdapter> admin;

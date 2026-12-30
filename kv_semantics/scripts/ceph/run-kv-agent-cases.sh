@@ -27,7 +27,9 @@ set -euo pipefail
 wrapper=$(cd "$(dirname "$0")" && pwd)/run-with-ceph-mon.sh
 filter=$1
 binary=$2
+budget=180
 case "$filter" in
+    --gtest_filter=AgentScaleTest.*) budget=1200 ;;
     --gtest_filter=AgentNetworkTest.*)
         command -v nft >/dev/null || { echo "Network tests require nft and NET_ADMIN" >&2; exit 1; }
         ;;
@@ -39,7 +41,6 @@ export KV_AGENT_CASE=1
 export KV_TEST_AUTO_OUT=0
 export KV_AUTO_MARK_IN=false
 export KV_CEPH_PROFILE=${KV_CEPH_PROFILE:-fast}
-budget=180
 if [[ $filter == --gtest_filter=AgentRecoveryTest.AutoOutAndRejoin ]]; then
     export KV_TEST_AUTO_OUT=1
     if [[ $KV_CEPH_PROFILE == standard ]]; then budget=1100; fi
@@ -78,8 +79,9 @@ for ((iteration = 1; iteration <= repeats; ++iteration)); do
     if "$wrapper" timeout -k 5 "$budget" "$binary" "$filter"; then
         echo "PASS $filter iteration $iteration"
         continue
+    else
+        status=$?
     fi
-    status=$?
     echo "FAIL $filter iteration $iteration of $repeats (exit $status, seed=${KV_JITTER_SEED:-random})" >&2
     exit 1
 done

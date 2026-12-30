@@ -24,6 +24,7 @@
 
 #pragma once
 #include <filesystem>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,8 @@ public:
     std::string GetClientKey() const;
     std::string CreateOsd(int id, std::string_view uuid) const;
     void MarkIn(int id) const;
+    nlohmann::json GetOsdMap() const;
+    nlohmann::json GetCrushMap() const;
     std::vector<std::string> GetPoolNames() const;
     std::vector<OsdStatus> GetOsdStatus() const;
 

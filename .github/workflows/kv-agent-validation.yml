@@ -8,6 +8,11 @@ name: KV Agent Validation
 on:
   workflow_dispatch:
     inputs:
+      scale_nodes:
+        description: Run scale tests after the selected suites
+        type: choice
+        options: ['off', '8', '16', '32', '64', '128']
+        default: 'off'
       concurrency:
         description: Run the concurrency probes after the ordinary suites
         type: boolean
@@ -72,11 +77,11 @@ jobs:
           fi
 
   validation:
-    name: unit, smoke, functional, recovery, network and concurrency probes
+    name: unit, smoke, functional, recovery, network, concurrency and scale
     needs: detect
     if: needs.detect.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 250
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,3 +146,21 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
             -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
             kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator concurrency
+
+      - name: Run scale suite
+        if: >-
+          !cancelled() &&
+          ((github.event_name == 'workflow_dispatch' && inputs.scale_nodes != 'off') ||
+           contains(github.event.head_commit.message, '[scale]') ||
+           contains(github.event.head_commit.message, '[scale:128]') ||
+           contains(github.event.pull_request.title, '[scale]'))
+        timeout-minutes: 185
+        env:
+          KV_SCALE_NODES: ${{ inputs.scale_nodes || (contains(github.event.head_commit.message, '[scale:128]') && '128') || '8' }}
+        run: |
+          echo "Scale suite with $KV_SCALE_NODES nodes"
+          docker run --rm --init --network none \
+            -e KV_SCALE_NODES -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
+            kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator scale

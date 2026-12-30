@@ -127,10 +127,12 @@ void KVCluster::Stop()
 {
     for (auto& [id, node] : nodes) node->Stop();
 }
-detail::Process& KVCluster::Manager() const
+detail::Process& KVGroup::Manager(const Pool& pool) const
 {
-    for (auto& [id, node] : nodes)
-        if (node->IsRunning()) return node->Agent();
+    for (int id : pool.node_ids) {
+        auto& node = cluster.GetNode(id);
+        if (node.IsRunning()) return node.Agent();
+    }
     throw std::logic_error("No running Agent");
 }
 namespace {
@@ -143,27 +145,35 @@ std::string CheckedName(std::string_view value)
 
 }  // namespace
 
-void KVCluster::PoolCommand(std::string_view action, std::string_view pool,
-                            const std::vector<int>& ids)
+void KVGroup::SetPoolActive(std::string_view name, bool active)
 {
-    if (ids.empty() || std::set<int>(ids.begin(), ids.end()).size() != ids.size())
-        throw std::invalid_argument("Expected distinct node IDs");
-    for (int id : ids) GetNode(id);
+    auto& pool = pools.at(CheckedName(name));
+    if (pool.active == active) return;
+    if (pool.namespacesActive) throw std::logic_error("Remove namespaces before the pool");
+    const auto op = active ? detail::cmd::CreatePool : detail::cmd::DeletePool;
     detail::Json request;
-    request[detail::cmd::Op] = std::string(action);
-    request["pool"] = CheckedName(pool);
-    request["ids"] = ids;
-    Manager().call(request, config.request_timeout);
+    request[detail::cmd::Op] = std::string(op);
+    request["pool"] = PoolName(name);
+    request["ids"] = pool.node_ids;
+    Manager(pool).call(request, cluster.config.request_timeout);
+    pool.active = active;
 }
 
-void KVCluster::NamespaceCommand(std::string_view action, std::string_view pool,
-                                 std::string_view ns)
+void KVGroup::SetNamespacesActive(std::string_view name, bool active)
 {
+    auto& pool = pools.at(CheckedName(name));
+    if (pool.namespaces.empty() || pool.namespacesActive == active) return;
+    if (!pool.active) throw std::logic_error("Activate the pool before its namespaces");
+    const auto op = active ? detail::cmd::CreateNamespace : detail::cmd::DeleteNamespace;
+    auto& worker = Manager(pool);
     detail::Json request;
-    request[detail::cmd::Op] = std::string(action);
-    request["pool"] = CheckedName(pool);
-    request["ns"] = CheckedName(ns);
-    Manager().call(request, config.request_timeout);
+    request[detail::cmd::Op] = std::string(op);
+    request["pool"] = PoolName(name);
+    for (const auto& ns : pool.namespaces) {
+        request["ns"] = ns;
+        worker.call(request, cluster.config.request_timeout);
+    }
+    pool.namespacesActive = active;
 }
 
 KVGroup& KVCluster::AddGroup()
@@ -199,7 +209,7 @@ void KVGroup::CreatePool(std::string_view pool_name, int node_count,
         for (int i = 0; i < node_count; ++i) {
             auto& node = cluster.AddNode();
             pool.node_ids.push_back(node.Id());
-            node.pool = prefix + pool_key;
+            node.pool = PoolName(pool_key);
             node.namespaces = namespaces;
         }
         pools.emplace(pool_key, std::move(pool));
@@ -211,14 +221,9 @@ void KVGroup::CreatePool(std::string_view pool_name, int node_count,
 
 void KVGroup::Activate()
 {
-    for (auto& [pool_key, pool] : pools) {
-        if (pool.active) continue;
-        // MON has one global root name space. Keep KVNS names unchanged for the client.
-        auto root = prefix + pool_key;
-        cluster.PoolCommand(detail::cmd::CreatePool, root, pool.node_ids);
-        for (const auto& ns : pool.namespaces)
-            cluster.NamespaceCommand(detail::cmd::CreateNamespace, root, ns);
-        pool.active = true;
+    for (const auto& [name, pool] : pools) {
+        SetPoolActive(name, true);
+        SetNamespacesActive(name, true);
     }
 }
 
@@ -226,11 +231,8 @@ void KVGroup::DeletePool(std::string_view pool_name)
 {
     const auto pool_key = CheckedName(pool_name);
     auto& pool = pools.at(pool_key);
-    if (pool.active) {
-        for (const auto& ns : pool.namespaces)
-            cluster.NamespaceCommand(detail::cmd::DeleteNamespace, prefix + pool_key, ns);
-        cluster.PoolCommand(detail::cmd::DeletePool, prefix + pool_key, pool.node_ids);
-    }
+    SetNamespacesActive(pool_key, false);
+    SetPoolActive(pool_key, false);
     auto node_ids = std::move(pool.node_ids);
     pools.erase(pool_key);
     for (int id : node_ids) cluster.RemoveNode(id);

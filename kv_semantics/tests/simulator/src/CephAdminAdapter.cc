@@ -70,9 +70,13 @@ std::string CephAdminAdapter::CreateOsd(int id, std::string_view uuid) const
 
 void CephAdminAdapter::MarkIn(int id) const { Execute("in", {std::to_string(id)}); }
 
+Json CephAdminAdapter::GetOsdMap() const { return Json::parse(Execute("dump")); }
+
+Json CephAdminAdapter::GetCrushMap() const { return Json::parse(Execute("crush")); }
+
 std::vector<std::string> CephAdminAdapter::GetPoolNames() const
 {
-    auto dump = Json::parse(Execute("dump"));
+    auto dump = GetOsdMap();
     std::vector<std::string> names;
     for (const auto& pool : dump.at("pools"))
         names.push_back(pool.at("pool_name").get<std::string>());
@@ -82,7 +86,7 @@ std::vector<std::string> CephAdminAdapter::GetPoolNames() const
 std::vector<OsdStatus> CephAdminAdapter::GetOsdStatus() const
 {
     std::vector<OsdStatus> result;
-    auto dump = Json::parse(Execute("dump"));
+    auto dump = GetOsdMap();
     for (auto& row : dump.at("osds")) {
         std::vector<std::string> addresses;
         if (row.contains("public_addr") && row["public_addr"].is_string())
