@@ -92,7 +92,7 @@ constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
 constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
 // crush map 读-改-写: 版本冲突 (mon 返回 -EPERM) 时重新读取并重试的次数上限
-constexpr int CRUSH_UPDATE_RETRY_MAX = 32;
+constexpr int CRUSH_UPDATE_RETRY_MAX = 256;
 
 std::string make_crush_root_name(std::string_view kv_pool)
 {
