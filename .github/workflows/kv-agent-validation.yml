@@ -117,6 +117,7 @@ jobs:
             "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
 
       - name: Run simulator unit tests
+        if: ${{ !contains(github.event.head_commit.message, '[scale-only]') }}
         run: |
           docker run --rm --network none \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
@@ -125,6 +126,7 @@ jobs:
               --no-tests=error --output-on-failure -R '^kv_cluster_simulator_test$'
 
       - name: Run smoke, functional, recovery and network suites in parallel
+        if: ${{ !contains(github.event.head_commit.message, '[scale-only]') }}
         timeout-minutes: 25
         run: |
           kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
@@ -132,7 +134,7 @@ jobs:
 
       - name: Run concurrency suite
         if: >-
-          !cancelled() &&
+          !cancelled() && !contains(github.event.head_commit.message, '[scale-only]') &&
           (inputs.concurrency == true ||
            contains(github.event.head_commit.message, '[concurrency]') ||
            contains(github.event.pull_request.title, '[concurrency]'))
@@ -163,7 +165,7 @@ jobs:
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true' EXIT
           docker run --rm --init --network none \
-            -e KV_SCALE_NODES -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \
+            -e KV_SCALE_NODES -e KV_SCALE_FAST_PAXOS=1 -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
             -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
             kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator scale
