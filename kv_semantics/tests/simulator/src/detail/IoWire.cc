@@ -288,6 +288,7 @@ Dwords EncodeSqe(const Sqe& sqe)
     }
 
     if (sqe.keys.size() != 1) throw InvalidField("single key expected");
+    if (sqe.bufferLength == 0) throw InvalidField("buffer length is zero");
     if (sqe.opcode == Opcode::kStore) { WriteDtypeAndDspec(out.data(), sqe); }
     WriteAddress(out.data(), 6, sqe.bufferAddress);
     out[8] = ((sqe.bufferMrKey & 0xFF) << 24) | (sqe.bufferLength & 0xFFFFFF);

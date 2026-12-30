@@ -408,6 +408,9 @@ Dwords BatchGrid(Opcode opcode, std::uint16_t count)
     grid[8] = count * static_cast<std::uint32_t>(kBatchEntryBytes);
     grid[9] = kDptrBatch << 24;
     grid[10] = count;
+    for (std::size_t index = 0; index < count; ++index) {
+        grid[kSqeDwords + index * kBatchEntryDwords + 7] = 512;
+    }
     return grid;
 }
 
@@ -518,6 +521,7 @@ TEST(IoFrame, CarriesAnEncodedSqeUnchanged)
     sqe.opcode = io::Opcode::kStore;
     sqe.cid = 7;
     sqe.namespaceId = 42;
+    sqe.bufferLength = 512;
     sqe.keys.push_back(io::MakeKey(5));
     io::IoFrame frame;
     frame.nodeId = 1;
