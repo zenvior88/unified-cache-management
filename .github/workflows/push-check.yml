@@ -1,22 +1,10 @@
 name: 'Push Commit Checks'
 
+# Experiment branch exp/kv-soft-roce only: the Soft-RoCE experiment has its own
+# workflow, so this branch must not spend CI capacity on the unrelated lint and
+# unit test suites. The formal branches keep the original push trigger.
 on:
-  push:
-    branches: [ "**" ] # ** matches all branches, while * matches only top-level branches without '/'
-    paths-ignore:
-      # Documentation and repository housekeeping cannot change lint or unit
-      # test outcomes, so pushing them must not spend CI capacity.
-      - 'docs/**'
-      - 'docs-next/**'
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - '.gitattributes'
-      - '.editorconfig'
-      - '.readthedocs.yaml'
-      - '.github/CODEOWNERS'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
+  workflow_dispatch:
 
 concurrency:
   group: push-check-${{ github.workflow }}-${{ github.ref }}

@@ -1,0 +1,107 @@
+name: KV Soft-RoCE Experiment
+
+# Experiment branch only (exp/kv-soft-roce). One job, one runner, so the kernel
+# modules and the RXE device stay alive for the whole run.
+#
+# Triggered manually or by pushes to the experiment branch that touch the
+# experiment files only.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp/kv-soft-roce]
+    paths:
+      - '.github/workflows/kv-soft-roce-exp.yml'
+      - 'kv_semantics/scripts/exp-soft-roce/**'
+
+concurrency:
+  group: kv-soft-roce-exp-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Same Ceph SDK image and digest as kv-agent-validation.yml.
+  IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+  CONTAINER: kv-soft-roce
+
+jobs:
+  soft-roce:
+    name: Soft-RoCE in the Ceph SDK container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Probe the runner RDMA environment
+        run: kv_semantics/scripts/exp-soft-roce/host-probe.sh
+
+      - name: Configure Soft-RoCE on the runner
+        run: kv_semantics/scripts/exp-soft-roce/host-setup.sh
+
+      - name: Pull the existing Ceph SDK image
+        run: |
+          docker pull "$IMAGE"
+          mkdir -p "$RUNNER_TEMP/kv-build"
+
+      - name: Start the Ceph SDK container
+        run: |
+          # One long running container: the packages installed in the next step
+          # must still be there for the build and for the RDMA verification.
+          # --network host replaces the --network none used by the normal CI,
+          # the RXE device lives in the runner network namespace.
+          args=(--name "$CONTAINER" --network host --ulimit memlock=-1:-1
+                -v "$GITHUB_WORKSPACE:/work:ro" -w /work
+                -v "$RUNNER_TEMP/kv-build:/build")
+          shopt -s nullglob
+          for dev in /dev/infiniband/*; do
+            echo "passing through $dev"
+            args+=(--device "$dev")
+          done
+          echo "docker run ${args[*]} $IMAGE sleep infinity"
+          docker run -d "${args[@]}" "$IMAGE" sleep infinity
+          docker exec "$CONTAINER" bash -c 'echo container-up; uname -a; cat /etc/os-release'
+
+      - name: Install RDMA dependencies in the container
+        run: |
+          docker exec -w /work "$CONTAINER" \
+            kv_semantics/scripts/exp-soft-roce/container-install-rdma.sh
+
+      - name: Build Agent and smoke tools
+        run: |
+          docker exec -w /work "$CONTAINER" \
+            kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Build simulator and control-plane tests
+        run: |
+          docker exec -w /work "$CONTAINER" \
+            kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+
+      - name: Check the build outputs
+        run: |
+          docker exec "$CONTAINER" bash -c '
+            set -e
+            ls -l /build/agent/lib
+            ls -l /build/agent/bin
+            ls -l /build/simulator/bin
+            test -f /build/agent/lib/libkv_agent.so
+            test -x /build/agent/bin/kv-osd-agent-smoke
+            echo "build outputs present"
+          '
+
+      - name: Verify Soft-RoCE in the container
+        run: |
+          docker exec -e RXE_DEV -e RXE_IP -w /work "$CONTAINER" \
+            kv_semantics/scripts/exp-soft-roce/container-verify-rdma.sh
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f "$CONTAINER" || true
+          sudo rdma link del "${RXE_DEV:-rxe0}" 2>/dev/null || true
+          sudo ip link del "${RXE_IFACE:-rxe-veth0}" 2>/dev/null || true
+          echo "cleanup done"
