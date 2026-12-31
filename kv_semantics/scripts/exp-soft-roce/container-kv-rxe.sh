@@ -41,7 +41,11 @@ for i in "${!nodes[@]}"; do
 done
 if [[ $1 == ping ]]; then exit 0; fi
 for ip in "${nodes[@]}"; do
-    timeout 15 grep -m1 "^READY $ip " < <(tail -n +1 -f "$dir/$ip.log") || exit 1
+    for _ in {1..150}; do
+        if grep -qF "READY $ip " "$dir/$ip.log"; then break; fi
+        sleep 0.1
+    done
+    grep -qF "READY $ip " "$dir/$ip.log"
     timeout 60 /build/client/kvclient_rxe_client "$RXE_IP" "$ip" 6810 "$client" 4096 >"$dir/$ip-client.log" 2>&1 &
     pids+=("$!")
 done

@@ -61,6 +61,20 @@ jobs:
           persist-credentials: false
           path: client-source
 
+      # Use the versions from the client's cmake/vendor instead of Jammy's packages.
+      - uses: actions/checkout@v4
+        with:
+          repository: fmtlib/fmt
+          ref: 40626af88bd7df9a5fb80be7b25ac85b122d6c21
+          path: client-source/kv_semantics/fmt
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gabime/spdlog
+          ref: 6fa36017cfd5731d617e1a934f0e5ea9c4445b13
+          path: client-source/kv_semantics/spdlog
+          persist-credentials: false
+
       - name: Pull the existing Ceph SDK image
         run: |
           docker pull "$IMAGE"
@@ -98,13 +112,22 @@ jobs:
       - name: Build production CPU RoCE client and RXE appliance
         run: |
           docker exec "$CONTAINER" bash -ec '
-            DEBIAN_FRONTEND=noninteractive apt-get install -y libfmt-dev libspdlog-dev zlib1g-dev
-            cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=ON -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF
+            DEBIAN_FRONTEND=noninteractive apt-get install -y zlib1g-dev
+            cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=ON -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF \
+              -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=ON
             cmake --build /build/client --parallel 4 --target kvclient_rxe_client kvclient_rxe_appliance
           '
 
       - name: P1 - Verify four concurrent KV client and appliance pairs
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh kv
+
+      - name: Check simulator and Socket provider after the frame split
+        run: |
+          docker exec "$CONTAINER" bash -ec '
+            cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON
+            cmake --build /build/io --parallel 4 --target io_stub_tests io_node_dataplane_tests io_provider
+            ctest --test-dir /build/io -R "^io_(stub|node_dataplane)_tests$" --no-tests=error --output-on-failure
+          '
 
       - name: Build Agent and smoke tools
         if: ${{ inputs.build }}
