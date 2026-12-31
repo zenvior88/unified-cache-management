@@ -28,7 +28,7 @@ fail() { echo "FATAL: $*" >&2; exit 1; }
 
 echo "===== install host-side tooling ====="
 sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends iproute2 rdma-core ibverbs-utils
+sudo apt-get install -y --no-install-recommends iproute2 rdma-core ibverbs-utils rdmacm-utils
 
 echo "===== make sure rdma_rxe exists for the running kernel ====="
 if ! modinfo rdma_rxe >/dev/null 2>&1; then
@@ -96,6 +96,18 @@ ls -l /dev/infiniband || fail "/dev/infiniband is empty"
 
 echo "===== IP connectivity over the veth pair ====="
 ping -c 2 -W 2 "$RXE_PEER_IP" || fail "veth pair is not usable"
+
+echo "===== host-side RDMA CM probe ====="
+# The container side reports that rping blocks in rdma_listen. Running the same
+# probe here tells whether the block comes from the container or from the
+# runner's RDMA stack (the runner also exposes a real HCAs).
+if command -v rping >/dev/null 2>&1; then
+    timeout 5 stdbuf -o0 -e0 rping -s -a "$RXE_IP" -p 18525 -d > /tmp/host-rping.log 2>&1
+    echo "host rping probe exit=$? (124 means it was still running after 5s)"
+    cat /tmp/host-rping.log
+else
+    echo "rping is not available on the host"
+fi
 
 echo "===== host-side view of the device ====="
 rdma link show
