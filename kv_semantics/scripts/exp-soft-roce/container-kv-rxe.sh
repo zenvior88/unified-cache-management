@@ -22,13 +22,17 @@ export RXE_CLIENT_GID="$client" KV_RXE_CLIENT=/build/client/kvclient_rxe_client
 case "$1" in
     kv) exec timeout 100 /build/io/bin/node_transport_test --gtest_filter=RoceData.Concurrent ;;
     recover) exec timeout 100 /build/io/bin/node_transport_test --gtest_filter=RoceData.Recover ;;
-    nodes|ping) ;;
+    nodes|view|ping) ;;
     *) exit 2 ;;
 esac
-if [[ $1 == nodes ]]; then
+if [[ $1 == nodes || $1 == view ]]; then
     export KV_AGENT_LIBRARY=/build/agent/lib/libkv_agent.so
     export LD_LIBRARY_PATH="/build/agent/lib:${LD_LIBRARY_PATH:-}"
     export KV_AGENT_CASE=1 KV_AUTO_MARK_IN=false KV_CEPH_PROFILE=fast
+    if [[ $1 == view ]]; then
+        exec timeout -k 10 360 kv_semantics/scripts/ceph/run-with-ceph-mon.sh \
+            /build/io/bin/node_transport_test --gtest_filter=MonitorView.Roce
+    fi
     for transport in Socket Roce; do
         timeout -k 10 360 kv_semantics/scripts/ceph/run-with-ceph-mon.sh \
             /build/io/bin/node_transport_test --gtest_filter="NodeTransport.$transport"

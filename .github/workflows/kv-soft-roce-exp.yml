@@ -55,21 +55,24 @@ jobs:
           for ip in $RXE_NODES; do sudo ip addr add "$ip/32" dev "$RXE_IFACE"; done
           ip -4 addr show dev "$RXE_IFACE"
 
-      - uses: actions/checkout@v4
+      - name: Checkout KVClient
+        uses: actions/checkout@v4
         with:
           repository: aisakaki/unified-cache-management
-          ref: ff1b3553d452a3bde949d4a59cd6330cd12ef739
+          ref: c1ca8e6936aa21350881a423c80493e43a194bd0
           persist-credentials: false
           path: client-source
 
       # Use the versions from the client's cmake/vendor instead of Jammy's packages.
-      - uses: actions/checkout@v4
+      - name: Checkout fmt
+        uses: actions/checkout@v4
         with:
           repository: fmtlib/fmt
           ref: 40626af88bd7df9a5fb80be7b25ac85b122d6c21
           path: client-source/kv_semantics/fmt
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Checkout spdlog
+        uses: actions/checkout@v4
         with:
           repository: gabime/spdlog
           ref: 6fa36017cfd5731d617e1a934f0e5ea9c4445b13
@@ -110,6 +113,9 @@ jobs:
       - name: P0 - Verify each node GID with RC ping-pong
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh ping
 
+      - name: Enable view.file in the upstream RXE test only
+        run: git -C client-source apply ../kv_semantics/scripts/exp-soft-roce/rxe-client-view.patch
+
       - name: Build production CPU RoCE client
         run: |
           docker exec "$CONTAINER" bash -ec '
@@ -137,6 +143,9 @@ jobs:
         run: |
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Route RoCE IO using a KVClientAgent snapshot from MON
+        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh view
 
       - name: Verify KVNode lifecycle with real MON, Agent and both transports
         timeout-minutes: 14

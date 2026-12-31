@@ -182,9 +182,8 @@ if(BUILD_TESTING)
             LABELS io-stub TIMEOUT 120)
 
         if(KV_ROCE_CLIENT_ROOT)
-            add_executable(node_transport_test tests/node_transport_test.cc)
-            target_link_libraries(node_transport_test PRIVATE kv_cluster_simulator kv_process
-                kv_socket_frame kv_io_stub GTest::Main)
+            add_agent_test(node_transport_test tests/node_transport_test.cc)
+            target_link_libraries(node_transport_test PRIVATE kv_socket_frame kv_io_stub)
             add_dependencies(node_transport_test kv-dataplane-worker simulator_fake_agent)
             target_compile_definitions(node_transport_test PRIVATE SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>")
         endif()
