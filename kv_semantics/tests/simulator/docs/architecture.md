@@ -86,7 +86,7 @@ flowchart TB
 - **主路径**：测试持有真实客户端；`SocketTransProvider` 实现传输接口，不负责选节点。原始 Frame 只用于协议和设备边界测试。
 - **另一种部署**：快速测试用 `StubTransProvider` 直接调用进程内的同一个设备实现，跳过网络和子进程。它不能验证进程故障隔离。
 
-源码：`tests/client_io.cc` · `adapter/SocketTransProvider.cc` · `src/MemoryIoBackendWorker.cc`
+源码：`tests/client_io.cc` · `adapter/SocketTransProvider.cc` · `src/KVDataPlaneWorker.cc`
 
 ## 03 ｜ 节点 OUT 后，同一个客户端如何更新路由？
 
@@ -238,7 +238,7 @@ flowchart LR
 - **最易误判**：`DropCompletions(true)` 发生在执行和记账之后。客户端等不到完成，不能据此推断写入没有发生。可恢复响应后再读取同一个 Key 验证。
 - **判定范围**：KeepAlive 不属于任何 ns，跳过成员检查但仍受设备故障影响。图只画已收到完整帧的主要分支，不包含 TCP 断开、坏帧或批量逐项结果的全部细节。
 
-源码：`src/MemoryIoBackendWorker.cc` · `src/detail/MemoryIoBackend.cc` · `tests/io_backend_test.cc`
+源码：`src/KVDataPlaneWorker.cc` · `src/detail/MemoryIoBackend.cc` · `tests/io_backend_test.cc`
 
 ## 08 ｜ 故障边界：Agent 和盘框可以独立重启
 

@@ -21,9 +21,9 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include "detail/DataPlaneWorker.h"
 #include "detail/MemoryIoBackend.h"
 #include "detail/Process.h"
-#include "detail/WorkerControl.h"
 #include "kv_types.h"
 #include "provider/cpu_roce/roce_tcp_channel.h"
 #include "provider/cpu_roce/roce_wire.h"
@@ -39,7 +39,7 @@ static_assert(kv::kCacheKeySizeBytes == io::kKeyBytes);
 constexpr unsigned kDepth = 32;
 constexpr unsigned kBatch = 16;
 constexpr unsigned kSlotBytes = 64 + kBatch * 36;
-constexpr unsigned kValueBytes = 1U << 20;
+using detail::kValueBytes;
 constexpr unsigned kTimeoutMs = 10000;
 
 void Check(bool condition, const char* message)
@@ -58,16 +58,6 @@ void CheckRc(int rc, const char* operation)
         throw std::runtime_error(std::string(operation) +
                                  " failed: " + std::strerror(rc > 0 ? rc : errno));
     }
-}
-
-unsigned Parse(const char* text, unsigned max)
-{
-    const auto* end = text + std::strlen(text);
-    unsigned value{};
-    const auto parsed = std::from_chars(text, end, value);
-    Check(parsed.ec == std::errc{} && parsed.ptr == end && value <= max,
-          "invalid numeric argument");
-    return value;
 }
 
 Message Receive(const TcpChannel& socket, std::uint8_t command, const std::uint8_t* first = nullptr)
@@ -95,19 +85,11 @@ struct Buffers {
     std::byte reply[16 + kBatch / 2];
 };
 
-struct Stats {
-    unsigned reads{}, writes{}, replies{};
-    std::uint64_t writeBudget = 64 * kValueBytes;
-};
-
 class Session {
 public:
-    Session(Stats& stats, io::MemoryIoBackend& backend, io::Handle handle)
-        : stats_(stats), backend_(backend), handle_(handle)
-    {
-    }
+    explicit Session(detail::DataPlaneWorker& worker) : worker_(worker) {}
 
-    void Open(const char* address, const char* device, int index = -1)
+    void Open(const char* address, const char* device)
     {
         in_addr ip{};
         Check(inet_pton(AF_INET, address, &ip) == 1 && ip.s_addr != INADDR_ANY,
@@ -125,7 +107,7 @@ public:
         ibv_port_attr port{};
         CheckRc(ibv_query_port(ctx_.get(), 1, &port), "ibv_query_port");
         Check(port.state == IBV_PORT_ACTIVE && port.link_layer == IBV_LINK_LAYER_ETHERNET &&
-                  port.gid_tbl_len > index,
+                  port.gid_tbl_len > 0,
               "invalid RoCE port or GID index");
         ibv_gid gid{};
 
@@ -133,18 +115,15 @@ public:
         expected[10] = expected[11] = 0xff;
         std::memcpy(expected.data() + 12, &ip, 4);
         // A managed node selects its GID from the exact address registered with MON.
-        if (index < 0) {
-            for (int i = 0; i < port.gid_tbl_len && i <= 255; ++i) {
-                if (!ibv_query_gid(ctx_.get(), 1, i, &gid) &&
-                    !std::memcmp(gid.raw, expected.data(), 16)) {
-                    index = i;
-                    break;
-                }
+        int index = -1;
+        for (int i = 0; i < port.gid_tbl_len && i <= 255; ++i) {
+            if (!ibv_query_gid(ctx_.get(), 1, i, &gid) &&
+                !std::memcmp(gid.raw, expected.data(), 16)) {
+                index = i;
+                break;
             }
         }
         Check(index >= 0, "no GID matches node IPv4");
-        CheckRc(ibv_query_gid(ctx_.get(), 1, index, &gid), "ibv_query_gid");
-        Check(std::memcmp(gid.raw, expected.data(), 16) == 0, "source IPv4 and GID differ");
         std::memcpy(local_.gid, gid.raw, 16);
         index_ = index;
         local_.lid = port.lid;
@@ -179,13 +158,12 @@ public:
         for (unsigned i = 0; i < kDepth; ++i) { PostReceive(i); }
     }
 
-    template <class Service>
-    bool Run(TcpChannel& listener, bool dropStoreReply, Service service)
+    bool Run(TcpChannel& listener)
     {
         std::string error;
         TcpChannel socket;
         for (;;) {
-            if (!service()) return false;
+            if (!worker_.Service()) return false;
             const auto status = TcpChannel::Accept(listener, 50, socket, error);
             if (status.code != kv::StatusCode::TIMEOUT) {
                 Check(status);
@@ -195,11 +173,11 @@ public:
         Handshake(socket);
         auto deadline = Clock::now() + 60s;
         for (;;) {
-            if (!service()) return false;
+            if (!worker_.Service()) return false;
             ibv_wc wc{};
             if (Poll(receive_.get(), IBV_WC_RECV, wc)) {
                 Check(wc.wr_id < kDepth && wc.byte_len <= kSlotBytes, "invalid receive completion");
-                Execute(buffers_->receives[wc.wr_id], wc.byte_len, dropStoreReply);
+                Execute(buffers_->receives[wc.wr_id], wc.byte_len);
                 PostReceive(wc.wr_id);
                 deadline = Clock::now() + 60s;
                 continue;
@@ -320,13 +298,13 @@ private:
             std::this_thread::yield();
         }
         if (read) {
-            ++stats_.reads;
+            ++worker_.rdmaReads;
         } else {
-            ++stats_.writes;
+            ++worker_.rdmaWrites;
         }
     }
 
-    void Execute(const std::byte* bytes, unsigned length, bool dropStoreReply)
+    void Execute(const std::byte* bytes, unsigned length)
     {
         Check(length >= 64 && length % 4 == 0, "invalid SQE length");
         io::Dwords words(length / 4);
@@ -357,7 +335,7 @@ private:
         }
 
         // Bound the lifetime and memory footprint of this one-shot test peer.
-        Check(backend_.Store().Requests().size() < 4096, "request budget exhausted");
+        Check(worker_.backend.Store().Requests().size() < 4096, "request budget exhausted");
         io::RequestBuffers local;
         for (std::size_t i = 0; i < sqe.entries.size(); ++i) {
             const auto& entry = sqe.entries[i];
@@ -366,24 +344,14 @@ private:
             auto* data = buffers_->transfer[i];
             if (store) {
                 const auto extent = std::uint64_t{entry.offset} + entry.length;
-                Check(extent <= stats_.writeBudget, "test write budget exhausted");
-                stats_.writeBudget -= extent;
+                Check(extent <= writeBudget_, "test write budget exhausted");
+                writeBudget_ -= extent;
                 Transfer(IBV_WR_RDMA_READ, data, entry.length, entry.bufferAddress,
                          entry.bufferMrKey);
             }
             local.entries.push_back({reinterpret_cast<std::uint8_t*>(data), kValueBytes});
         }
-        if (dropStoreReply) {
-            Check(store, "expected Store before reconnect");
-            backend_.SetDropCompletions(true);
-        }
-        const auto answer = backend_.Execute(handle_, sqe, local);
-        if (dropStoreReply) {
-            backend_.SetDropCompletions(false);
-            Check(!answer && backend_.Store().Requests().back().status == io::kStatusOk,
-                  "expected a committed Store with no reply");
-            std::cout << "Store executed, response withheld" << std::endl;
-        }
+        const auto answer = worker_.backend.Execute(worker_.handle, sqe, local);
         if (!answer) { return; }
         const auto& cqe = *answer;
         // Never write uninitialized or stale staging bytes for a missing key.
@@ -418,14 +386,12 @@ private:
         const auto marker = htole32((std::uint32_t{cqe.status} << 17) | cqe.cid);
         std::memcpy(reply + 12, &marker, 4);
         Transfer(IBV_WR_RDMA_WRITE, reply + 12, 4, sqe.responseAddress + 12, sqe.responseMrKey);
-        ++stats_.replies;
     }
 
-    Stats& stats_;
+    detail::DataPlaneWorker& worker_;
+    std::uint64_t writeBudget_ = 64 * kValueBytes;
     QpInfo local_{};
     unsigned index_{};
-    io::MemoryIoBackend& backend_;
-    io::Handle handle_;
     // Reverse destruction releases the QP before CQs, MR and backing memory.
     std::unique_ptr<Buffers> buffers_{std::make_unique<Buffers>()};
     std::unique_ptr<ibv_context, decltype(&ibv_close_device)> ctx_{nullptr, ibv_close_device};
@@ -436,110 +402,23 @@ private:
     std::unique_ptr<ibv_qp, decltype(&ibv_destroy_qp)> qp_{nullptr, ibv_destroy_qp};
 };
 
-// Serialize control operations with IO so snapshots see complete commands.
-bool ServiceControl(int fd, detail::WorkerControl& control)
-{
-    pollfd channel{fd, POLLIN, 0};
-    const auto ready = ::poll(&channel, 1, 0);
-    if (ready == 0 || (ready < 0 && errno == EINTR)) return true;
-    Check(ready > 0, "poll control channel failed");
-    const auto request = detail::receivePacket(fd, -1);
-    if (request.is_null()) return false;
-    try {
-        detail::sendPacket(fd, {
-                                   {"result", control.Apply(request)}
-        });
-    } catch (const std::exception& error) {
-        detail::sendPacket(fd, {
-                                   {"error", error.what()}
-        });
-    }
-    return true;
-}
+}  // namespace
 
-void RunManaged(int fd)
+void sim::detail::RunRoce(int fd, const Json& init, const io::Endpoint& endpoint)
 {
-    const auto init = detail::receivePacket(fd, -1);
-    const auto id = init.at("id").get<std::uint32_t>();
+    DataPlaneWorker worker(fd, init, endpoint);
     const auto device = init.at("device").get<std::string>();
-    const auto endpoint = detail::EndpointOf(init.at("address").get<std::string>());
-    io::MemoryIoBackend backend(
-        {
-            {io::EndpointKey(endpoint), id}
-    },
-        std::make_unique<io::MemoryIoStore>(kValueBytes));
-    const auto handle = backend.Connect(endpoint);
-    detail::WorkerControl control(id, endpoint, backend);
     TcpChannel listener;
     std::string error;
     Check(TcpChannel::Listen(endpoint.ip, endpoint.port, 1, listener, error));
     bool ready = false;
     for (;;) {
-        Stats stats;
-        Session peer(stats, backend, handle);
+        Session peer(worker);
         peer.Open(endpoint.ip.c_str(), device.c_str());
         if (!ready) {
-            detail::sendPacket(fd, {
-                                       {"result", true}
-            });
+            worker.Ready();
             ready = true;
         }
-        if (!peer.Run(listener, false, [&] { return ServiceControl(fd, control); })) break;
+        if (!peer.Run(listener)) return;
     }
-    backend.Disconnect({handle});
-}
-
-}  // namespace
-
-int main(int argc, char** argv)
-{
-    Stats stats;
-    int rc = 0;
-    try {
-        if (argc == 2) {
-            RunManaged(Parse(argv[1], INT32_MAX));
-            return 0;
-        }
-        const bool recover = argc == 6 && std::string_view(argv[5]) == "--recover";
-        Check(argc == 5 || recover, "usage: kv-roce-worker <ip> <port> <device> <gid> [--recover]");
-        const auto port = Parse(argv[2], 65535);
-        Check(port, "port zero is invalid");
-        const io::Endpoint endpoint{argv[1], static_cast<std::uint16_t>(port)};
-        io::MemoryIoBackend backend(
-            {
-                {io::EndpointKey(endpoint), 1}
-        },
-            std::make_unique<io::MemoryIoStore>(kValueBytes));
-        const auto handle = backend.Connect(endpoint);
-        TcpChannel listener;
-        std::string error;
-        Check(TcpChannel::Listen(argv[1], port, 1, listener, error));
-        for (unsigned session = 0; session < (recover ? 2U : 1U); ++session) {
-            Session peer(stats, backend, handle);
-            peer.Open(argv[1], argv[3], Parse(argv[4], 255));
-            if (!session) { std::cout << "READY " << argv[1] << ' ' << port << std::endl; }
-            const auto deadline = Clock::now() + 75s;
-            peer.Run(listener, recover && !session, [&] {
-                Check(Clock::now() < deadline, "standalone session timeout");
-                return true;
-            });
-        }
-        backend.Disconnect({handle});
-        std::cout << "MemoryIoBackend commands=" << backend.Store().Requests().size()
-                  << " remaining=" << backend.Store().CountForNode(1) << std::endl;
-    } catch (const std::exception& e) {
-        if (argc == 2) {
-            try {
-                detail::sendPacket(std::atoi(argv[1]), {
-                                                           {"error", e.what()}
-                });
-            } catch (...) {
-            }
-        }
-        std::cerr << "appliance error: " << e.what() << std::endl;
-        rc = 1;
-    }
-    std::cout << "replies=" << stats.replies << " rdma_reads=" << stats.reads
-              << " rdma_writes=" << stats.writes << std::endl;
-    return rc;
 }

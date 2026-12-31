@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: aisakaki/unified-cache-management
-          ref: a4e8182f7b9e8693f4f49ac6c2808ae6ad3c95eb
+          ref: ff1b3553d452a3bde949d4a59cd6330cd12ef739
           persist-credentials: false
           path: client-source
 

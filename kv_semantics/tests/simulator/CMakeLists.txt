@@ -57,14 +57,21 @@ add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
 
 # Only the optional CPU RoCE peer needs the new client's wire handshake.
 set(KV_ROCE_CLIENT_ROOT "" CACHE PATH "KVClient source tree (kv_semantics)")
+option(KV_DATAPLANE_STUB "Build the data-plane stub core and its unit tests" OFF)
+if(KV_DATAPLANE_STUB OR KV_ROCE_CLIENT_ROOT)
+    add_executable(kv-dataplane-worker src/KVDataPlaneWorker.cc src/transport/SocketServer.cc)
+    target_link_libraries(kv-dataplane-worker PRIVATE kv_io_control kv_process kv_socket_frame Threads::Threads)
+endif()
 if(KV_ROCE_CLIENT_ROOT)
+    target_compile_definitions(kv_cluster_simulator PRIVATE KV_HAS_ROCE=1)
+    target_compile_definitions(kv-dataplane-worker PRIVATE KV_HAS_ROCE=1)
     find_library(IBVERBS_LIBRARY ibverbs REQUIRED)
     set(roce_src "${KV_ROCE_CLIENT_ROOT}/src/provider/cpu_roce")
-    add_executable(kv-roce-worker src/RoceWorker.cc
+    target_sources(kv-dataplane-worker PRIVATE src/transport/RoceServer.cc
         ${roce_src}/roce_wire.cc ${roce_src}/roce_tcp_channel.cc)
-    target_include_directories(kv-roce-worker PRIVATE
+    target_include_directories(kv-dataplane-worker PRIVATE
         ${KV_ROCE_CLIENT_ROOT}/include ${KV_ROCE_CLIENT_ROOT}/src ${KV_ROCE_CLIENT_ROOT}/src/common)
-    target_link_libraries(kv-roce-worker PRIVATE kv_io_control kv_process Threads::Threads ${IBVERBS_LIBRARY})
+    target_link_libraries(kv-dataplane-worker PRIVATE ${IBVERBS_LIBRARY})
 endif()
 
 include(CTest)
@@ -87,7 +94,6 @@ if(BUILD_TESTING)
 
     set_tests_properties(kv_cluster_simulator_test PROPERTIES LABELS unit TIMEOUT 60)
 
-    option(KV_DATAPLANE_STUB "Build the data-plane stub core and its unit tests" OFF)
     option(KV_DATAPLANE_ADAPTER "Build the provider adapter and the data-plane smoke test" OFF)
     set(KV_DATAPLANE_KV_CLIENT_LIB "" CACHE FILEPATH
         "Prebuilt libkv_client for the data-plane smoke test")
@@ -165,8 +171,6 @@ if(BUILD_TESTING)
         # Node process: the worker executable and the process-level test that
         # starts it and talks to both channels. They live outside the core,
         # because they need POSIX sockets and JSON.
-        add_executable(kv-memory-io-backend-worker src/MemoryIoBackendWorker.cc)
-        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_control kv_process kv_socket_frame)
 
         # The data plane as an execution body of a node: the node identity it
         # shares, its own lifecycle, and the two failure levels.
@@ -174,14 +178,15 @@ if(BUILD_TESTING)
             SOURCES tests/io_node_dataplane_test.cc
             LINK kv_io_stub kv_socket_frame kv_cluster_simulator kv_process GTest::Main
             DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
-            DEPENDS kv-memory-io-backend-worker simulator_fake_agent
+            DEPENDS kv-dataplane-worker simulator_fake_agent
             LABELS io-stub TIMEOUT 120)
 
-        if(TARGET kv-roce-worker)
+        if(KV_ROCE_CLIENT_ROOT)
             add_executable(node_transport_test tests/node_transport_test.cc)
             target_link_libraries(node_transport_test PRIVATE kv_cluster_simulator kv_process
                 kv_socket_frame kv_io_stub GTest::Main)
-            add_dependencies(node_transport_test kv-roce-worker kv-memory-io-backend-worker)
+            add_dependencies(node_transport_test kv-dataplane-worker simulator_fake_agent)
+            target_compile_definitions(node_transport_test PRIVATE SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>")
         endif()
 
         add_library(io_provider STATIC
@@ -205,7 +210,7 @@ if(BUILD_TESTING)
                 SOURCES tests/io_namespace_process_test.cc
                 LINK io_adapter kv_cluster_simulator kv_process GTest::Main
                 DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
-                DEPENDS kv-memory-io-backend-worker simulator_fake_agent
+                DEPENDS kv-dataplane-worker simulator_fake_agent
                 LABELS io-dataplane TIMEOUT 180)
         endif()
     endif()

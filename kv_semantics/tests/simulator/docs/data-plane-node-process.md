@@ -1,13 +1,13 @@
 # Testing the KV storage device
 
 `MemoryIoBackend` is the device implementation in both modes. Fast tests call it
-in process. For isolation and restart tests, `kv-memory-io-backend-worker` runs
+in process. For isolation and restart tests, `kv-dataplane-worker` runs
 one backend per node, **not one per namespace**. The store indexes data by node,
 namespace and key. A restart loses the contents of that node only.
 
 ## CPU RoCE transport
 
-The optional `kv-roce-worker` uses the RC handshake and queue setup adapted from
+The optional RoCE transport uses the RC handshake and queue setup adapted from
 `kvclient/impl`'s `tests/rxe_appliance.cc`. Set `KV_ROCE_CLIENT_ROOT` to the absolute
 path of that checkout's `kv_semantics` directory and install libibverbs development
 headers to build it. The default Socket build has no verbs dependency.
@@ -17,16 +17,16 @@ addresses into a frame payload. The RoCE worker stages batch values in a registe
 buffer per entry, writes back only successful loads, then publishes CQE word 3 last.
 It supports batch Store/Load, Exist, Delete and KeepAlive with one RC QP per session.
 
-Run `kv-roce-worker IP PORT DEVICE GID [--recover]` on an isolated test network.
-Each process owns its store. In recovery mode the first Store commits without a
-completion and a second connection reads it back from the same backend. Separate
-Socket and RoCE processes do not share live data. The standalone checks run four
-independent client/worker pairs without a MON or an Agent.
+Each KVNode starts one `kv-dataplane-worker`. Its init packet selects either
+`socket` or `roce` for the lifetime of that process. Both use the same control
+channel. The `RoceData.Concurrent` test starts one client per node without MON
+or Agent. `RoceData.Recover` drops the Store completion through KVNode, then
+checks that a new connection can read the committed data.
 
 ## Managed node transports
 
 The cluster defaults to Socket when its worker is built. An Agent-only build
-keeps working without that binary. A RoCE cluster must have the verbs worker,
+keeps working without that binary. A RoCE cluster must have a worker built with verbs support,
 an explicit device and a list of IPv4 addresses already configured on the host.
 
 ```cpp

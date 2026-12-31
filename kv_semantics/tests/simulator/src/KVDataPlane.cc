@@ -34,10 +34,7 @@
 namespace sim {
 namespace {
 
-const char* WorkerName(DataTransport transport)
-{
-    return transport == DataTransport::Roce ? "kv-roce-worker" : "kv-memory-io-backend-worker";
-}
+constexpr char kWorker[] = "kv-dataplane-worker";
 
 detail::Json Call(detail::Process& worker, double timeout, std::string_view op,
                   detail::Json fields = detail::Json::object())
@@ -66,10 +63,13 @@ KVDataPlane::KVDataPlane(Config config) : config_(std::move(config))
 
 KVDataPlane::~KVDataPlane() = default;
 
-bool KVDataPlane::Available(DataTransport transport)
+bool KVDataPlane::Available([[maybe_unused]] DataTransport transport)
 {
+#ifndef KV_HAS_ROCE
+    if (transport == DataTransport::Roce) return false;
+#endif
     std::error_code error;
-    return std::filesystem::exists(detail::resources() / WorkerName(transport), error);
+    return std::filesystem::exists(detail::resources() / kWorker, error);
 }
 
 std::uint16_t KVDataPlane::DataPort() const
@@ -92,14 +92,14 @@ detail::Process& KVDataPlane::Worker()
 void KVDataPlane::Start()
 {
     if (IsRunning()) { return; }
-    const auto name = WorkerName(config_.transport);
-    if (!Available(config_.transport)) throw std::runtime_error(std::string("Missing ") + name);
-    const std::vector<std::string> argv{(detail::resources() / name).string()};
+    if (!Available(config_.transport)) throw std::runtime_error("Data-plane worker or requested transport unavailable");
+    const std::vector<std::string> argv{(detail::resources() / kWorker).string()};
     auto child =
         std::make_unique<detail::Process>(config_.root, "dataplane-" + std::to_string(config_.id),
                                           argv, config_.shutdownTimeout, true);
-    detail::Json init = {{"id", config_.id}, {"address", Address()}};
+    detail::Json init = {{"id", config_.id}, {"address", Address()}, {"transport", "socket"}};
     if (config_.transport == DataTransport::Roce) {
+        init["transport"] = "roce";
         init["device"] = config_.roceDevice;
     }
     child->call(init, config_.requestTimeout);
@@ -192,6 +192,8 @@ KVDataPlane::DeviceStatus KVDataPlane::Status()
     device.node = status.at(detail::iocmd::field::Node).get<std::uint32_t>();
     device.ip = status.at(detail::iocmd::field::Ip).get<std::string>();
     device.port = status.at(detail::iocmd::field::Port).get<std::uint16_t>();
+    device.rdmaReads = status.at(detail::iocmd::field::RdmaReads).get<std::uint64_t>();
+    device.rdmaWrites = status.at(detail::iocmd::field::RdmaWrites).get<std::uint64_t>();
     device.entries = status.at(detail::iocmd::field::Entries).get<std::size_t>();
     for (const auto& id : status.at(detail::iocmd::field::Namespaces)) {
         device.namespaces.push_back(id.get<std::uint32_t>());

@@ -4,8 +4,10 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "KVCluster.h"
 #include "detail/Process.h"
 #include "io_frames.h"
@@ -20,6 +22,78 @@ std::string Required(const char* key)
     return value;
 }
 
+KVClusterConfig Config(DataTransport transport, const std::string& library)
+{
+    KVClusterConfig config;
+    config.agent_library = library;
+    config.transport = transport;
+    if (transport == DataTransport::Roce) config.roce_device = Required("RXE_DEV");
+    std::istringstream ips(Required("RXE_NODES"));
+    for (std::string ip; ips >> ip;) config.node_ips.push_back(ip);
+    return config;
+}
+
+std::unique_ptr<detail::Process> StartClient(const detail::Directory& root, KVNode& node,
+                                             bool recover = false)
+{
+    const auto endpoint = node.DataEndpoint();
+    std::vector<std::string> args{Required("KV_RXE_CLIENT"),  Required("RXE_IP"),
+                                  endpoint.address,           std::to_string(endpoint.port),
+                                  Required("RXE_CLIENT_GID"), "4096"};
+    if (recover) args.emplace_back("--recover");
+    return std::make_unique<detail::Process>(root.path, "client-" + std::to_string(node.Id()), args,
+                                             2);
+}
+
+void CheckClient(KVNode& node, detail::Process& client, bool recover = false)
+{
+    const auto result = client.output(45);
+    ASSERT_NE(result.find("RXE client PASS"), std::string::npos) << result;
+    if (recover) {
+        EXPECT_NE(result.find("RXE missing response reported as connection error"),
+                  std::string::npos)
+            << result;
+    }
+    const auto status = node.DataPlane().Status();
+    EXPECT_EQ(status.entries, 0u);
+    EXPECT_FALSE(node.Requests(0, 1).empty());
+    EXPECT_GT(status.rdmaReads, 0u);
+    EXPECT_GT(status.rdmaWrites, 0u);
+    std::cout << node.Ip() << " rdma_reads=" << status.rdmaReads
+              << " rdma_writes=" << status.rdmaWrites << std::endl;
+}
+
+// Exercise only the data plane, without starting an Agent or MON.
+TEST(RoceData, Concurrent)
+{
+    const auto config = Config(DataTransport::Roce, SIMULATOR_FAKE_AGENT_LIB);
+    ASSERT_GT(config.node_ips.size(), 1u);
+    KVCluster cluster(config);
+    detail::Directory root;
+    std::vector<std::unique_ptr<detail::Process>> clients;
+    for (const auto& ip : config.node_ips) {
+        auto& node = cluster.AddNode();
+        ASSERT_EQ(node.Ip(), ip);
+        node.DataPlane().Start();
+    }
+    for (int id : cluster.NodeIds()) clients.push_back(StartClient(root, cluster.GetNode(id)));
+    for (int id : cluster.NodeIds()) CheckClient(cluster.GetNode(id), *clients.at(id));
+}
+
+TEST(RoceData, Recover)
+{
+    KVCluster cluster(Config(DataTransport::Roce, SIMULATOR_FAKE_AGENT_LIB));
+    auto& node = cluster.AddNode();
+    node.DataPlane().Start();
+    detail::Directory root;
+    node.DropCompletions(true);
+    auto client = StartClient(root, node, true);
+    // Restore replies after the Store commits, before the client reconnects.
+    detail::WaitFor(0.01, 8, "committed Store", [&] { return node.EntryCount() > 0; });
+    node.DropCompletions(false);
+    CheckClient(node, *client, true);
+}
+
 void VerifyIo(KVNode& node, DataTransport transport)
 {
     const auto endpoint = node.DataEndpoint();
@@ -30,13 +104,8 @@ void VerifyIo(KVNode& node, DataTransport transport)
     ASSERT_EQ(endpoint.address, node.Ip());
     if (transport == DataTransport::Roce) {
         detail::Directory root;
-        detail::Process client(root.path, "client",
-                               {Required("KV_RXE_CLIENT"), Required("RXE_IP"), endpoint.address,
-                                std::to_string(endpoint.port), Required("RXE_CLIENT_GID"), "4096"},
-                               2);
-        const auto result = client.output(45);
-        ASSERT_NE(result.find("RXE client PASS"), std::string::npos) << result;
-        EXPECT_EQ(node.EntryCount(), 0u);
+        auto client = StartClient(root, node);
+        ASSERT_NO_FATAL_FAILURE(CheckClient(node, *client));
     } else {
         tests::DataChannel channel(node.Id(), {endpoint.address, endpoint.port});
         const auto reply = channel.StorePattern(1, 7, io::MakeKey(1), 512);
@@ -53,12 +122,7 @@ void VerifyIo(KVNode& node, DataTransport transport)
 
 void Exercise(DataTransport transport)
 {
-    KVClusterConfig config;
-    config.agent_library = Required("KV_AGENT_LIBRARY");
-    config.transport = transport;
-    if (transport == DataTransport::Roce) config.roce_device = Required("RXE_DEV");
-    std::istringstream ips(Required("RXE_NODES"));
-    for (std::string ip; ips >> ip;) config.node_ips.push_back(ip);
+    auto config = Config(transport, Required("KV_AGENT_LIBRARY"));
     ASSERT_FALSE(config.node_ips.empty());
     KVCluster cluster(config);
     for (const auto& ip : config.node_ips) ASSERT_EQ(cluster.AddNode().Ip(), ip);

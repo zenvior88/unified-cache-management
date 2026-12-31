@@ -283,6 +283,8 @@ inline constexpr char Matched[] = "matched";
 inline constexpr char Ip[] = "ip";
 inline constexpr char Port[] = "port";
 inline constexpr char Entries[] = "entries";
+inline constexpr char RdmaReads[] = "rdmaReads";
+inline constexpr char RdmaWrites[] = "rdmaWrites";
 }  // namespace field
 
 }  // namespace iocmd

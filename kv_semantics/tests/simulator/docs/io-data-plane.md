@@ -105,7 +105,7 @@ bit 31   30   29:28   27:25   24:17   16
 
 ## 3. 节点进程
 
-`kv-memory-io-backend-worker` 把设备装进一个进程，两条通道：
+`kv-dataplane-worker` 把设备装进一个进程，两条通道：
 
 - **数据通道**：每个消息一个 `SocketFrame`（magic、nodeId、cid、SQE dword 网格、客户端内存段与字节），单帧上限 64 MiB。socket 到不了客户端内存，所以请求引用的内存随请求一起走，设备把地址解析到帧内字节。
 - **控制通道**：JSON 包。init 包 `{"id", "address", "store"?}`（给了 `store` 就用文件盘框）；操作有 `setNamespaces`、`setBusy`、`setLinkFailure`、`setDelay`、`setDropCompletions`、`setForcedEntryResult`、`clearForcedEntryResults`、`setMembershipPolicy`、`status`、`violations`、`requests`。
@@ -121,7 +121,7 @@ bit 31   30   29:28   27:25   24:17   16
 | `include/SocketFrame.h`、`src/detail/SocketFrame.cc` | Socket 帧编解码及内存映射 |
 | `include/detail/IoStore.h`、`src/detail/IoStore.cc` | 存储接口与两种实现 |
 | `include/detail/MemoryIoBackend.h`、`src/detail/MemoryIoBackend.cc` | 设备 |
-| `include/IoWorker.h`、`src/MemoryIoBackendWorker.cc`、`include/detail/WorkerControl.h` | 节点进程的两条通道与控制操作 |
+| `include/IoWorker.h`、`src/KVDataPlaneWorker.cc`、`include/detail/WorkerControl.h` | 节点进程的两条通道与控制操作 |
 | `tests/io_wire_test.cc`、`tests/io_backend_test.cc`、`tests/io_file_store_test.cc` | 编解码、设备、文件盘框的用例 |
 | `tests/io_contract_test.cc` | 与生产 `kv_protocol.cc` 的打包对齐 |
 | `tests/io_node_dataplane_test.cc` | 节点进程端到端 |

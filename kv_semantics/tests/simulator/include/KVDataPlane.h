@@ -117,6 +117,7 @@ public:
         std::uint16_t port{};
         std::vector<std::uint32_t> namespaces;
         std::size_t entries{};
+        std::uint64_t rdmaReads{}, rdmaWrites{};
     };
     DeviceStatus Status();
     // Journal pages start after since; zero limit returns all remaining records.
