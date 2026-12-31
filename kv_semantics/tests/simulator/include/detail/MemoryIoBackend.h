@@ -53,7 +53,11 @@ struct RequestBuffers {
     std::uint8_t* payload{};
     std::size_t capacity{};
     // The batch opcodes: one buffer per entry, in entry order.
-    std::vector<std::uint8_t*> entries;
+    struct Entry {
+        std::uint8_t* data;
+        std::size_t capacity;
+    };
+    std::vector<Entry> entries;
 };
 
 // In-memory backend for the data-plane stub. It resolves a node from the

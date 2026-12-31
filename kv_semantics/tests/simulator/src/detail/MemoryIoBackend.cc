@@ -57,7 +57,8 @@ RequestBuffers ResolveBuffers(const IoRequest& request, const Sqe& sqe)
             }
             buffers.entries.reserve(sqe.entries.size());
             for (const auto& entry : sqe.entries) {
-                buffers.entries.push_back(request.resolve(entry.bufferAddress, entry.length));
+                buffers.entries.push_back(
+                    {request.resolve(entry.bufferAddress, entry.length), entry.length});
             }
             break;
         default: break;
@@ -236,6 +237,15 @@ std::optional<Cqe> MemoryIoBackend::Execute(Handle handle, const Sqe& sqe,
         throw InvalidField("batch buffer count mismatch");
     }
 
+    for (std::size_t i = 0; i < sqe.entries.size(); ++i) {
+        if (sqe.entries[i].length > buffers.entries[i].capacity) {
+            throw InvalidField("batch buffer too small");
+        }
+    }
+    if ((sqe.opcode == Opcode::kStore || sqe.opcode == Opcode::kRetrieve) && sqe.keys.empty()) {
+        throw InvalidField("missing key");
+    }
+
     std::chrono::milliseconds delay;
     {
         std::lock_guard lock(mutex_);
@@ -365,7 +375,7 @@ std::optional<Cqe> MemoryIoBackend::Execute(Handle handle, const Sqe& sqe,
                 Bytes results(sqe.entries.size(), kBatchEntryOk);
                 for (std::size_t index = 0; index < sqe.entries.size(); ++index) {
                     const auto& entry = sqe.entries[index];
-                    auto* buffer = buffers.entries[index];
+                    auto* buffer = buffers.entries[index].data;
                     if (buffer == nullptr) {
                         results[index] = kBatchEntryRetryNotAdvised;
                         continue;
@@ -387,7 +397,7 @@ std::optional<Cqe> MemoryIoBackend::Execute(Handle handle, const Sqe& sqe,
                 Bytes results(sqe.entries.size(), kBatchEntryOk);
                 for (std::size_t index = 0; index < sqe.entries.size(); ++index) {
                     const auto& entry = sqe.entries[index];
-                    auto* buffer = buffers.entries[index];
+                    auto* buffer = buffers.entries[index].data;
                     if (buffer == nullptr) {
                         results[index] = kBatchEntryRetryNotAdvised;
                         continue;

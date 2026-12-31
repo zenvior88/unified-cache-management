@@ -5,6 +5,24 @@ in process. For isolation and restart tests, `kv-memory-io-backend-worker` runs
 one backend per node, **not one per namespace**. The store indexes data by node,
 namespace and key. A restart loses the contents of that node only.
 
+## CPU RoCE transport
+
+The optional `kv-roce-worker` uses the RC handshake and queue setup adapted from
+`kvclient/impl`'s `tests/rxe_appliance.cc`. Set `KV_ROCE_CLIENT_ROOT` to the absolute
+path of that checkout's `kv_semantics` directory and install libibverbs development
+headers to build it. The default Socket build has no verbs dependency.
+
+Both paths execute commands in `MemoryIoBackend::Execute`. Socket requests resolve
+addresses into a frame payload. The RoCE worker stages batch values in a registered
+buffer per entry, writes back only successful loads, then publishes CQE word 3 last.
+It supports batch Store/Load, Exist, Delete and KeepAlive with one RC QP per session.
+
+Run `kv-roce-worker IP PORT DEVICE GID [--recover]` on an isolated test network.
+Each process owns its store. In recovery mode the first Store commits without a
+completion and a second connection reads it back from the same backend. Separate
+Socket and RoCE processes do not share live data. The workflow exercises four
+independent client/worker pairs without a MON or an Agent.
+
 ## Choose a test entry point
 
 | What to verify | Start here |

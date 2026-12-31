@@ -15,8 +15,10 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 #include "detail/MemoryIoBackend.h"
 #include "kv_types.h"
 #include "provider/cpu_roce/roce_tcp_channel.h"
@@ -34,6 +36,7 @@ constexpr unsigned kBatch = 16;
 constexpr unsigned kSlotBytes = 64 + kBatch * 36;
 constexpr unsigned kValueBytes = 1U << 20;
 constexpr unsigned kTimeoutMs = 10000;
+
 void Check(bool condition, const char* message)
 {
     if (!condition) { throw std::runtime_error(message); }
@@ -89,12 +92,15 @@ struct Buffers {
 
 struct Stats {
     unsigned reads{}, writes{}, replies{};
+    std::uint64_t writeBudget = 64 * kValueBytes;
 };
 
 class Session {
 public:
     Session(Stats& stats, io::MemoryIoBackend& backend, io::Handle handle)
-        : stats_(stats), backend_(backend), handle_(handle) {}
+        : stats_(stats), backend_(backend), handle_(handle)
+    {
+    }
 
     void Open(const char* address, const char* device, unsigned index)
     {
@@ -306,21 +312,27 @@ private:
         const bool load = sqe.opcode == Opcode::kBatchRetrieve;
         const bool probe = sqe.opcode == Opcode::kKeepAlive;
         const bool query = sqe.opcode == Opcode::kExist;
-        Check(store || load || probe || query || sqe.opcode == Opcode::kDelete, "unexpected opcode");
+        Check(store || load || probe || query || sqe.opcode == Opcode::kDelete,
+              "unexpected opcode");
         const auto stride = store || load ? io::kBatchEntryBytes : io::kKeyEntryBytes;
         Check(sqe.cid && (words[0] & 0xff00) == (probe ? 0x2000U : 0x6000U) &&
                   sqe.batchNumber <= kBatch && length == 64 + sqe.batchNumber * stride &&
                   words[8] == length - 64 && words[9] == (probe ? 0U : 0x01000000U) &&
-                  (words[10] >> 16) == unsigned(query), "invalid batch descriptor");
+                  (words[10] >> 16) == unsigned(query),
+              "invalid batch descriptor");
         Check(sqe.responseAddress && !(sqe.responseAddress % 4) && sqe.responseMrKey &&
-                  sqe.responseAddress <= UINT64_MAX - sizeof(buffers_->reply), "invalid reply");
+                  sqe.responseAddress <= UINT64_MAX - sizeof(buffers_->reply),
+              "invalid reply");
         for (unsigned i = 0; i < sqe.batchNumber; ++i) {
             const auto* key = bytes + 64 + i * stride + (store || load ? 4 : 0);
             Check(std::any_of(key, key + io::kKeyBytes, [](auto x) { return x != std::byte{}; }) &&
-                      std::all_of(key + io::kKeyBytes, key + 16, [](auto x) { return x == std::byte{}; }),
+                      std::all_of(key + io::kKeyBytes, key + 16,
+                                  [](auto x) { return x == std::byte{}; }),
                   "invalid key or padding");
         }
 
+        // Bound the lifetime and memory footprint of this one-shot test peer.
+        Check(backend_.Store().Requests().size() < 4096, "request budget exhausted");
         io::RequestBuffers local;
         for (std::size_t i = 0; i < sqe.entries.size(); ++i) {
             const auto& entry = sqe.entries[i];
@@ -328,18 +340,27 @@ private:
                   "invalid value descriptor");
             auto* data = buffers_->transfer[i];
             if (store) {
-                Transfer(IBV_WR_RDMA_READ, data, entry.length, entry.bufferAddress, entry.bufferMrKey);
+                const auto extent = std::uint64_t{entry.offset} + entry.length;
+                Check(extent <= stats_.writeBudget, "test write budget exhausted");
+                stats_.writeBudget -= extent;
+                Transfer(IBV_WR_RDMA_READ, data, entry.length, entry.bufferAddress,
+                         entry.bufferMrKey);
             }
-            local.entries.push_back(reinterpret_cast<std::uint8_t*>(data));
+            local.entries.push_back({reinterpret_cast<std::uint8_t*>(data), kValueBytes});
+        }
+        if (dropStoreReply) {
+            Check(store, "expected Store before reconnect");
+            backend_.SetDropCompletions(true);
         }
         const auto answer = backend_.Execute(handle_, sqe, local);
+        if (dropStoreReply) {
+            backend_.SetDropCompletions(false);
+            Check(!answer && backend_.Store().Requests().back().status == io::kStatusOk,
+                  "expected a committed Store with no reply");
+            std::cout << "Store executed, response withheld" << std::endl;
+        }
         if (!answer) { return; }
         const auto& cqe = *answer;
-        if (dropStoreReply) {
-            Check(store && !cqe.status, "expected successful Store before reconnect");
-            std::cout << "Store executed, response withheld" << std::endl;
-            return;
-        }
         // Never write uninitialized or stale staging bytes for a missing key.
         if (load && (cqe.status == io::kStatusOk || cqe.status == io::kStatusCheckResultBuffer)) {
             for (std::size_t i = 0; i < sqe.entries.size(); ++i) {
@@ -402,8 +423,11 @@ int main(int argc, char** argv)
         const auto port = Parse(argv[2], 65535);
         Check(port, "port zero is invalid");
         const io::Endpoint endpoint{argv[1], static_cast<std::uint16_t>(port)};
-        io::MemoryIoBackend backend({{io::EndpointKey(endpoint), 1}},
-                                    std::make_unique<io::MemoryIoStore>(kValueBytes));
+        io::MemoryIoBackend backend(
+            {
+                {io::EndpointKey(endpoint), 1}
+        },
+            std::make_unique<io::MemoryIoStore>(kValueBytes));
         const auto handle = backend.Connect(endpoint);
         TcpChannel listener;
         std::string error;

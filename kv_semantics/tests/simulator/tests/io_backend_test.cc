@@ -368,6 +368,35 @@ TEST_F(IoBackendTest, DeleteRemovesEntriesAndStaysSuccessful)
     EXPECT_EQ(Retrieve(first, 1, present, 8).completion.status, kStatusKeyNotExist);
 }
 
+TEST_F(IoBackendTest, StagedAndEncodedRequestsShareStorage)
+{
+    const auto key = MakeKey(15);
+    Bytes value{1, 2, 3, 4};
+    Sqe sqe;
+    sqe.opcode = Opcode::kBatchStore;
+    sqe.namespaceId = kNamespaceId;
+    sqe.batchNumber = 1;
+    sqe.entries.push_back({0, key, kFirstEntryAddress, 0, 4});
+    RequestBuffers local;
+    local.entries.push_back({value.data(), value.size()});
+
+    const auto written = backend.Execute(first, sqe, local);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(written->status, kStatusOk);
+    EXPECT_EQ(Retrieve(first, kNamespaceId, key, 4).bytes, value);
+
+    ASSERT_TRUE(BatchStore(first, kNamespaceId, {{key, {5, 6, 7, 8}}}));
+    sqe.opcode = Opcode::kBatchRetrieve;
+    const auto loaded = backend.Execute(first, sqe, local);
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->status, kStatusOk);
+    EXPECT_EQ(value, (Bytes{5, 6, 7, 8}));
+
+    local.entries[0].capacity = 3;
+    EXPECT_THROW(backend.Execute(first, sqe, local), InvalidField);
+    EXPECT_THROW(backend.Execute(first, sqe, {}), InvalidField);
+}
+
 TEST_F(IoBackendTest, BatchStoreAndRetrievePerEntry)
 {
     // Two keys go in with one batch; a third key was never stored, so the
