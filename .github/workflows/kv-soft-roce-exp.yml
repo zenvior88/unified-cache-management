@@ -30,6 +30,7 @@ env:
   # Same Ceph SDK image and digest as kv-agent-validation.yml.
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
   CONTAINER: kv-soft-roce
+  RXE_NODES: "10.200.0.11 10.200.0.12 10.200.0.13 10.200.0.14"
 
 jobs:
   soft-roce:
@@ -47,6 +48,18 @@ jobs:
 
       - name: Configure Soft-RoCE on the runner
         run: kv_semantics/scripts/exp-soft-roce/host-setup.sh
+
+      - name: Add node addresses to the isolated RXE interface
+        run: |
+          for ip in $RXE_NODES; do sudo ip addr add "$ip/32" dev "$RXE_IFACE"; done
+          ip -4 addr show dev "$RXE_IFACE"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: aisakaki/unified-cache-management
+          ref: bb628a7043794836ed150c884cbba80365c95409
+          persist-credentials: false
+          path: client-source
 
       - name: Pull the existing Ceph SDK image
         run: |
@@ -78,6 +91,20 @@ jobs:
         run: |
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/exp-soft-roce/container-install-rdma.sh
+
+      - name: P0 - Verify each node GID with RC ping-pong
+        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh ping
+
+      - name: Build production CPU RoCE client and RXE appliance
+        run: |
+          docker exec "$CONTAINER" bash -ec '
+            DEBIAN_FRONTEND=noninteractive apt-get install -y libfmt-dev libspdlog-dev zlib1g-dev
+            cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=ON -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF
+            cmake --build /build/client --parallel 4 --target kvclient_rxe_client kvclient_rxe_appliance
+          '
+
+      - name: P1 - Verify four concurrent KV client and appliance pairs
+        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh kv
 
       - name: Build Agent and smoke tools
         if: ${{ inputs.build }}
