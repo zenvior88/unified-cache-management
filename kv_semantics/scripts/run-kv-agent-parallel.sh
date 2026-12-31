@@ -30,6 +30,9 @@ mkdir -p "$reports"
 reports=$(realpath "$reports")
 prefix="kv-agent-$$"
 suites=(smoke functional recovery network)
+if [[ ${4:-} == --concurrency ]]; then
+    suites+=(concurrency)
+fi
 declare -A pids
 
 cleanup() {
@@ -47,6 +50,7 @@ run_suite() {
     local -a options=() command=(kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator "$suite")
     case "$suite" in
         smoke) command=(kv_semantics/scripts/run-kv-agent-smoke.sh /build/agent) ;;
+        concurrency) options+=(-e "KV_CASE_REPEATS=${KV_CASE_REPEATS:-1}") ;;
         network)
             # Install nft in a disposable image. Tests themselves have no external network.
             sdk="$prefix-network"

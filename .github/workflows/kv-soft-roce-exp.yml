@@ -1,11 +1,5 @@
 name: KV Soft-RoCE Experiment
 
-# Experiment branch only (exp/kv-soft-roce). One job, one runner, so the kernel
-# modules and the RXE device stay alive for the whole run.
-#
-# Triggered manually or by pushes to the experiment branch that touch the
-# experiment files only.
-
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +12,7 @@ on:
     paths:
       - '.github/workflows/kv-soft-roce-exp.yml'
       - 'kv_semantics/scripts/exp-soft-roce/**'
+      - 'kv_semantics/scripts/run-kv-agent-parallel.sh'
       - 'kv_semantics/tests/simulator/**'
 
 concurrency:
@@ -30,18 +25,47 @@ permissions:
 env:
   # Same Ceph SDK image and digest as kv-agent-validation.yml.
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
-  CONTAINER: kv-soft-roce
-  RXE_DEV: rxe0
-  RXE_IFACE: rxe-veth0
-  RXE_IP: 10.200.0.1
-  FULL: ${{ inputs.build || contains(github.event.head_commit.message, '[full]') }}
-  RXE_NODES: "10.200.0.11 10.200.0.12 10.200.0.13 10.200.0.14"
 
 jobs:
-  soft-roce:
-    name: Soft-RoCE in the Ceph SDK container
+  agent:
+    name: Agent validation
+    if: inputs.build || contains(github.event.head_commit.message, '[full]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Agent, smoke tools and control-plane tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/kv-build"
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" "$IMAGE" bash -ec '
+              kv_semantics/scripts/build-kv-agent.sh /build/agent
+              kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+              ctest --test-dir /build/simulator --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
+            '
+
+      - name: Run smoke, functional, recovery, network and concurrency in parallel
+        timeout-minutes: 30
+        env:
+          KV_CASE_REPEATS: 3
+        run: |
+          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
+            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports" --concurrency
+
+  kvclient:
+    name: KVClient Socket and Soft-RoCE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CONTAINER: kv-soft-roce
+      RXE_DEV: rxe0
+      RXE_IFACE: rxe-veth0
+      RXE_IP: 10.200.0.1
+      RXE_NODES: "10.200.0.11 10.200.0.12 10.200.0.13 10.200.0.14"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -128,28 +152,6 @@ jobs:
       - name: Verify KVNode lifecycle with real MON, Agent and both transports
         timeout-minutes: 14
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh nodes
-
-      - name: Build Agent suites
-        id: agent_build
-        if: env.FULL == 'true'
-        run: docker exec "$CONTAINER" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
-
-      - name: Run smoke, functional, recovery and network in isolated containers
-        if: env.FULL == 'true'
-        timeout-minutes: 25
-        run: |
-          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
-            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports"
-
-      - name: Run concurrency suite
-        if: ${{ !cancelled() && env.FULL == 'true' && steps.agent_build.outcome == 'success' }}
-        timeout-minutes: 30
-        run: |
-          docker run --rm --init --network none \
-            -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results -e KV_CASE_REPEATS=3 \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
-            kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator concurrency
 
       - name: Collect RXE diagnostics on failure
         if: failure()
