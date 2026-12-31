@@ -46,6 +46,16 @@ using NodeSet = std::set<std::uint32_t>;
 // each of them, so one owner never drops a node another one contributes.
 using OwnerCounts = std::map<std::uint32_t, std::map<std::uint32_t, int>>;
 
+// Borrowed CPU memory. Transports finish staging inputs before Execute and
+// retain the buffers until all output transfers complete.
+struct RequestBuffers {
+    // Store and Retrieve: the one buffer of the request.
+    std::uint8_t* payload{};
+    std::size_t capacity{};
+    // The batch opcodes: one buffer per entry, in entry order.
+    std::vector<std::uint8_t*> entries;
+};
+
 // In-memory backend for the data-plane stub. It resolves a node from the
 // endpoint of its connection, keeps entries per node and namespace, and can
 // drop or delay completions.
@@ -68,6 +78,8 @@ public:
     // node answered needs it, so it stays out of the IoBackend boundary.
     bool ResolveNode(Handle handle, std::uint32_t& node) const;
     std::optional<Cqe> Submit(const IoRequest& request) override;
+
+    std::optional<Cqe> Execute(Handle handle, const Sqe& sqe, const RequestBuffers& buffers);
 
     // Completions are suppressed while set, which the caller sees as a timeout.
     void SetDropCompletions(bool drop);

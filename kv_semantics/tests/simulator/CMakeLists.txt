@@ -55,6 +55,18 @@ target_include_directories(kv_cluster_simulator PUBLIC include)
 target_link_libraries(kv_cluster_simulator PRIVATE kv_process kv_io_control)
 add_dependencies(kv_cluster_simulator kv-osd-agent-worker)
 
+# Only the optional CPU RoCE peer needs the new client's wire handshake.
+set(KV_ROCE_CLIENT_ROOT "" CACHE PATH "KVClient source tree (kv_semantics)")
+if(KV_ROCE_CLIENT_ROOT)
+    find_library(IBVERBS_LIBRARY ibverbs REQUIRED)
+    set(roce_src "${KV_ROCE_CLIENT_ROOT}/src/provider/cpu_roce")
+    add_executable(kv-roce-worker src/RoceWorker.cc
+        ${roce_src}/roce_wire.cc ${roce_src}/roce_tcp_channel.cc)
+    target_include_directories(kv-roce-worker PRIVATE
+        ${KV_ROCE_CLIENT_ROOT}/include ${KV_ROCE_CLIENT_ROOT}/src ${KV_ROCE_CLIENT_ROOT}/src/common)
+    target_link_libraries(kv-roce-worker PRIVATE kv_io_stub Threads::Threads ${IBVERBS_LIBRARY})
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)

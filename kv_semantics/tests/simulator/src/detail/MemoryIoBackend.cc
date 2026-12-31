@@ -34,14 +34,6 @@ namespace {
 // The client memory one request refers to, resolved before the backend takes
 // its lock. A resolver may take a lock of its own, so it must never run under
 // the lock of the backend.
-struct RequestBuffers {
-    // Store and Retrieve: the one buffer of the request.
-    std::uint8_t* payload{};
-    std::size_t capacity{};
-    // The batch opcodes: one buffer per entry, in entry order.
-    std::vector<std::uint8_t*> entries;
-};
-
 RequestBuffers ResolveBuffers(const IoRequest& request, const Sqe& sqe)
 {
     RequestBuffers buffers;
@@ -234,7 +226,15 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
     // sleeps without it: nothing this backend calls back into may run under
     // its lock.
     const auto sqe = DecodeSqe(request.sqe, request.sqeDwords);
-    const auto buffers = ResolveBuffers(request, sqe);
+    return Execute(request.handle, sqe, ResolveBuffers(request, sqe));
+}
+
+std::optional<Cqe> MemoryIoBackend::Execute(Handle handle, const Sqe& sqe,
+                                            const RequestBuffers& buffers)
+{
+    if (buffers.entries.size() != sqe.entries.size()) {
+        throw InvalidField("batch buffer count mismatch");
+    }
 
     std::chrono::milliseconds delay;
     {
@@ -245,7 +245,7 @@ std::optional<Cqe> MemoryIoBackend::Submit(const IoRequest& request)
 
     std::lock_guard lock(mutex_);
     std::uint32_t node = 0;
-    if (!ResolveConnection(request.handle, node)) {
+    if (!ResolveConnection(handle, node)) {
         throw std::runtime_error("request on a stale or unknown handle");
     }
 

@@ -22,6 +22,11 @@ gid() {
 client=$(gid "$RXE_IP")
 read -ra nodes <<<"$RXE_NODES"
 pids=()
+mode=()
+if [[ $1 == recover ]]; then
+    nodes=("${nodes[0]}")
+    mode=(--recover)
+fi
 for i in "${!nodes[@]}"; do
     ip=${nodes[i]}
     server=$(gid "$ip")
@@ -36,7 +41,7 @@ for i in "${!nodes[@]}"; do
         wait "$pid"
         continue
     fi
-    timeout 75 /build/client/kvclient_rxe_appliance "$ip" 6810 "$RXE_DEV" "$server" >"$log" 2>&1 &
+    timeout 75 /build/io/bin/kv-roce-worker "$ip" 6810 "$RXE_DEV" "$server" "${mode[@]}" >"$log" 2>&1 &
     pids+=("$!")
 done
 if [[ $1 == ping ]]; then exit 0; fi
@@ -46,12 +51,16 @@ for ip in "${nodes[@]}"; do
         sleep 0.1
     done
     grep -qF "READY $ip " "$dir/$ip.log"
-    timeout 60 /build/client/kvclient_rxe_client "$RXE_IP" "$ip" 6810 "$client" 4096 >"$dir/$ip-client.log" 2>&1 &
+    timeout 60 /build/client/kvclient_rxe_client "$RXE_IP" "$ip" 6810 "$client" 4096 "${mode[@]}" >"$dir/$ip-client.log" 2>&1 &
     pids+=("$!")
 done
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 for ip in "${nodes[@]}"; do
+    grep -Eq 'MemoryIoBackend commands=[1-9][0-9]* remaining=0$' "$dir/$ip.log"
+    if [[ $1 == recover ]]; then
+        grep -q 'RXE missing response reported as connection error' "$dir/$ip-client.log"
+    fi
     grep -q 'RXE client PASS' "$dir/$ip-client.log"
     grep -Eq 'rdma_reads=[1-9][0-9]* rdma_writes=[1-9]' "$dir/$ip.log"
 done
