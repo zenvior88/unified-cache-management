@@ -62,7 +62,8 @@ KVCluster::KVCluster(KVClusterConfig options) : config(std::move(options))
             if (inet_ntop(AF_INET, &address->sin_addr, ip, sizeof ip)) local.insert(ip);
         }
         for (const auto& ip : config.node_ips)
-            if (!local.erase(ip)) throw std::invalid_argument("Duplicate or non-local node IP: " + ip);
+            if (!local.erase(ip))
+                throw std::invalid_argument("Duplicate or non-local node IP: " + ip);
     }
     if (config.port <= 0 || config.port > 65535 || !config.heartbeat_interval)
         throw std::invalid_argument("Invalid port or heartbeat");
@@ -93,7 +94,8 @@ KVNode& KVCluster::AddNode()
         if (base + nextNode >= 0x7fffffff) throw std::out_of_range("Loopback range exhausted");
         in_addr addr{htonl(base + nextNode)};
         char text[INET_ADDRSTRLEN];
-        if (!inet_ntop(AF_INET, &addr, text, sizeof text)) throw std::runtime_error("Invalid node IP");
+        if (!inet_ntop(AF_INET, &addr, text, sizeof text))
+            throw std::runtime_error("Invalid node IP");
         ip = text;
     } else {
         std::set<std::string> used;

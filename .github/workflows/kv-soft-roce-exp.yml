@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: aisakaki/unified-cache-management
-          ref: c1ca8e6936aa21350881a423c80493e43a194bd0
+          ref: caceb7213164a06cf7e1bc31544eff16faa9c54d
           persist-credentials: false
           path: client-source
 
@@ -113,22 +113,19 @@ jobs:
       - name: P0 - Verify each node GID with RC ping-pong
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh ping
 
-      - name: Enable view.file in the upstream RXE test only
-        run: git -C client-source apply ../kv_semantics/scripts/exp-soft-roce/rxe-client-view.patch
-
       - name: Build production CPU RoCE client
         run: |
           docker exec "$CONTAINER" bash -ec '
             DEBIAN_FRONTEND=noninteractive apt-get install -y zlib1g-dev
-            cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=ON -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF \
+            cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=OFF -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF \
               -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=ON
-            cmake --build /build/client --parallel 4 --target kvclient_rxe_client
+            cmake --build /build/client --parallel 4 --target kv_client
           '
 
       - name: Build both transports and verify Socket IO
         run: |
           docker exec "$CONTAINER" bash -ec '
-            cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
+            cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_KV_CLIENT_LIB=/build/client/libkv_client.so -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
             cmake --build /build/io --parallel 4 --target node_transport_test kv_cluster_simulator_test io_stub_tests io_node_dataplane_tests io_provider
             ctest --test-dir /build/io -R "^(kv_cluster_simulator_test|io_stub_tests|io_node_dataplane_tests)$" --no-tests=error --output-on-failure
           '

@@ -181,10 +181,13 @@ if(BUILD_TESTING)
             DEPENDS kv-dataplane-worker simulator_fake_agent
             LABELS io-stub TIMEOUT 120)
 
-        if(KV_ROCE_CLIENT_ROOT)
+        if(KV_ROCE_CLIENT_ROOT AND KV_DATAPLANE_KV_CLIENT_LIB)
+            add_executable(kv-roce-io-client tests/roce_io_client.cc)
+            target_include_directories(kv-roce-io-client PRIVATE ${KV_ROCE_CLIENT_ROOT}/include)
+            target_link_libraries(kv-roce-io-client PRIVATE "${KV_DATAPLANE_KV_CLIENT_LIB}")
             add_agent_test(node_transport_test tests/node_transport_test.cc)
             target_link_libraries(node_transport_test PRIVATE kv_socket_frame kv_io_stub)
-            add_dependencies(node_transport_test kv-dataplane-worker simulator_fake_agent)
+            add_dependencies(node_transport_test kv-roce-io-client kv-dataplane-worker simulator_fake_agent)
             target_compile_definitions(node_transport_test PRIVATE SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>")
         endif()
 

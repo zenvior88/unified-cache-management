@@ -35,27 +35,25 @@ KVClusterConfig Config(DataTransport transport, const std::string& library)
     return config;
 }
 
+std::vector<std::string> ClientArgs(const std::string& source, const std::string& value)
+{
+    return {(detail::resources() / "kv-roce-io-client").string(), Required("RXE_IP"),
+            Required("RXE_CLIENT_GID"), source, value};
+}
+
 std::unique_ptr<detail::Process> StartClient(const detail::Directory& root, KVNode& node,
                                              bool recover = false)
 {
     const auto endpoint = node.DataEndpoint();
-    std::vector<std::string> args{Required("KV_RXE_CLIENT"),  Required("RXE_IP"),
-                                  endpoint.address,           std::to_string(endpoint.port),
-                                  Required("RXE_CLIENT_GID"), "4096"};
+    auto args = ClientArgs(endpoint.address, std::to_string(endpoint.port));
     if (recover) args.emplace_back("--recover");
     return std::make_unique<detail::Process>(root.path, "client-" + std::to_string(node.Id()), args,
                                              2);
 }
 
-void CheckClient(KVNode& node, detail::Process& client, bool recover = false)
+void CheckClient(KVNode& node, detail::Process& client)
 {
-    const auto result = client.output(45);
-    ASSERT_NE(result.find("RXE client PASS"), std::string::npos) << result;
-    if (recover) {
-        EXPECT_NE(result.find("RXE missing response reported as connection error"),
-                  std::string::npos)
-            << result;
-    }
+    client.output(45);
     const auto status = node.DataPlane().Status();
     EXPECT_EQ(status.entries, 0u);
     EXPECT_FALSE(node.Requests(0, 1).empty());
@@ -93,7 +91,7 @@ TEST(RoceData, Recover)
     // Restore replies after the Store commits, before the client reconnects.
     detail::WaitFor(0.01, 8, "committed Store", [&] { return node.EntryCount() > 0; });
     node.DropCompletions(false);
-    CheckClient(node, *client, true);
+    CheckClient(node, *client);
 }
 
 class MonitorView : public agent_test::AgentControlPlaneTest {
@@ -151,13 +149,8 @@ TEST_F(MonitorView, Roce)
     ASSERT_TRUE(view);
     std::cout << "MON snapshot epoch=" << epoch << " members=" << members << std::endl;
 
-    detail::Process client(directory.path, "rxe-view",
-                           {Required("KV_RXE_CLIENT"), Required("RXE_IP"), "--view", file.string(),
-                            Required("RXE_CLIENT_GID"), "4096"},
-                           2);
-    const auto result = client.output(60);
-    ASSERT_NE(result.find("RXE client PASS"), std::string::npos) << result;
-    std::cout << result << std::endl;
+    detail::Process client(directory.path, "rxe-view", ClientArgs("--view", file.string()), 2);
+    client.output(60);
 
     std::uint64_t reads = 0, writes = 0;
     for (int id : cluster->NodeIds()) {

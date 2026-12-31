@@ -18,7 +18,7 @@ gid() {
     return 1
 }
 client=$(gid "$RXE_IP")
-export RXE_CLIENT_GID="$client" KV_RXE_CLIENT=/build/client/kvclient_rxe_client
+export RXE_CLIENT_GID="$client"
 case "$1" in
     kv) exec timeout 100 /build/io/bin/node_transport_test --gtest_filter=RoceData.Concurrent ;;
     recover) exec timeout 100 /build/io/bin/node_transport_test --gtest_filter=RoceData.Recover ;;

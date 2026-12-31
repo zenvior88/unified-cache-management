@@ -385,7 +385,10 @@ TEST_F(IoBackendTest, StagedAndEncodedRequestsShareStorage)
     ASSERT_EQ(written->status, kStatusOk);
     EXPECT_EQ(Retrieve(first, kNamespaceId, key, 4).bytes, value);
 
-    ASSERT_TRUE(BatchStore(first, kNamespaceId, {{key, {5, 6, 7, 8}}}));
+    ASSERT_TRUE(BatchStore(first, kNamespaceId,
+                           {
+                               {key, {5, 6, 7, 8}}
+    }));
     sqe.opcode = Opcode::kBatchRetrieve;
     const auto loaded = backend.Execute(first, sqe, local);
     ASSERT_TRUE(loaded);

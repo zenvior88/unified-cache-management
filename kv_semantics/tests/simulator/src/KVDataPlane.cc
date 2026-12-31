@@ -92,12 +92,17 @@ detail::Process& KVDataPlane::Worker()
 void KVDataPlane::Start()
 {
     if (IsRunning()) { return; }
-    if (!Available(config_.transport)) throw std::runtime_error("Data-plane worker or requested transport unavailable");
+    if (!Available(config_.transport))
+        throw std::runtime_error("Data-plane worker or requested transport unavailable");
     const std::vector<std::string> argv{(detail::resources() / kWorker).string()};
     auto child =
         std::make_unique<detail::Process>(config_.root, "dataplane-" + std::to_string(config_.id),
                                           argv, config_.shutdownTimeout, true);
-    detail::Json init = {{"id", config_.id}, {"address", Address()}, {"transport", "socket"}};
+    detail::Json init = {
+        {"id",        config_.id},
+        {"address",   Address() },
+        {"transport", "socket"  }
+    };
     if (config_.transport == DataTransport::Roce) {
         init["transport"] = "roce";
         init["device"] = config_.roceDevice;

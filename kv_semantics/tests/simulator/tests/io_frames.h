@@ -78,8 +78,8 @@ inline detail::FrameChannel Connect(const io::Endpoint& endpoint)
 }
 
 inline io::SocketFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
-                               std::uint32_t namespaceId, const io::Key& key,
-                               const io::Bytes& bytes)
+                                   std::uint32_t namespaceId, const io::Key& key,
+                                   const io::Bytes& bytes)
 {
     io::Sqe sqe;
     sqe.cid = cid;
@@ -102,7 +102,7 @@ inline io::SocketFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std:
 // One frame for a whole batch: every item gets its own client range and its
 // own place in the payload.
 inline io::SocketFrame BatchFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
-                              std::uint32_t namespaceId, const std::vector<BatchItem>& items)
+                                  std::uint32_t namespaceId, const std::vector<BatchItem>& items)
 {
     io::Sqe sqe;
     sqe.cid = cid;
