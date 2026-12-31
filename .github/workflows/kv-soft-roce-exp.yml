@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       build:
-        description: Also build the full control-plane test suite
+        description: Run Agent suites including concurrency, excluding scale
         type: boolean
         default: false
   push:
@@ -31,6 +31,10 @@ env:
   # Same Ceph SDK image and digest as kv-agent-validation.yml.
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
   CONTAINER: kv-soft-roce
+  RXE_DEV: rxe0
+  RXE_IFACE: rxe-veth0
+  RXE_IP: 10.200.0.1
+  FULL: ${{ inputs.build || contains(github.event.head_commit.message, '[full]') }}
   RXE_NODES: "10.200.0.11 10.200.0.12 10.200.0.13 10.200.0.14"
 
 jobs:
@@ -44,16 +48,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Probe the runner RDMA environment
-        run: kv_semantics/scripts/exp-soft-roce/host-probe.sh
-
       - name: Configure Soft-RoCE on the runner
         run: kv_semantics/scripts/exp-soft-roce/host-setup.sh
-
-      - name: Add node addresses to the isolated RXE interface
-        run: |
-          for ip in $RXE_NODES; do sudo ip addr add "$ip/32" dev "$RXE_IFACE"; done
-          ip -4 addr show dev "$RXE_IFACE"
 
       - name: Checkout KVClient
         uses: actions/checkout@v4
@@ -86,37 +82,22 @@ jobs:
 
       - name: Start the Ceph SDK container
         run: |
-          # One long running container: the packages installed in the next step
-          # must still be there for the build and for the RDMA verification.
-          # --network host replaces the --network none used by the normal CI,
-          # the RXE device lives in the runner network namespace.
-          args=(--name "$CONTAINER" --network host --ulimit memlock=-1:-1
-                -v "$GITHUB_WORKSPACE:/work:ro" -w /work
-                -v "$RUNNER_TEMP/kv-build:/build")
-          shopt -s nullglob
-          for dev in /dev/infiniband/*; do
-            # Only character device nodes can be passed with --device; the
-            # by-ibdev and by-path entries are directories of symlinks.
-            [ -c "$dev" ] || continue
-            echo "passing through $dev"
-            args+=(--device "$dev")
-          done
-          echo "docker run ${args[*]} $IMAGE sleep infinity"
-          docker run -d "${args[@]}" "$IMAGE" sleep infinity
-          docker exec "$CONTAINER" bash -c 'echo container-up; uname -a; cat /etc/os-release'
+          docker run -d --name "$CONTAINER" --network host --ulimit memlock=-1:-1 \
+            --device "$RXE_UVERBS" -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" "$IMAGE" sleep infinity
 
-      - name: Install RDMA dependencies in the container
+      - name: Install verbs and build dependencies
         run: |
-          docker exec -w /work "$CONTAINER" \
-            kv_semantics/scripts/exp-soft-roce/container-install-rdma.sh
+          docker exec "$CONTAINER" apt-get update -qq
+          docker exec -e DEBIAN_FRONTEND=noninteractive "$CONTAINER" apt-get install -y \
+            --no-install-recommends libibverbs-dev ibverbs-providers ibverbs-utils zlib1g-dev
 
-      - name: P0 - Verify each node GID with RC ping-pong
+      - name: Verify each node GID with RC ping-pong
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh ping
 
       - name: Build production CPU RoCE client
         run: |
           docker exec "$CONTAINER" bash -ec '
-            DEBIAN_FRONTEND=noninteractive apt-get install -y zlib1g-dev
             cmake -S client-source/kv_semantics -B /build/client -DBUILD_UNIT_TESTS=OFF -DKVCLIENT_ENABLE_CPU_ROCE=ON -DDOWNLOAD_DEPENDENCE=OFF \
               -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=ON
             cmake --build /build/client --parallel 4 --target kv_client
@@ -126,8 +107,8 @@ jobs:
         run: |
           docker exec "$CONTAINER" bash -ec '
             cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_KV_CLIENT_LIB=/build/client/libkv_client.so -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
-            cmake --build /build/io --parallel 4 --target node_transport_test kv_cluster_simulator_test io_stub_tests io_node_dataplane_tests io_provider
-            ctest --test-dir /build/io -R "^(kv_cluster_simulator_test|io_stub_tests|io_node_dataplane_tests)$" --no-tests=error --output-on-failure
+            cmake --build /build/io --parallel 4 --target node_transport_test kv_cluster_simulator_test io_stub_tests io_contract_tests io_node_dataplane_tests io_provider
+            ctest --test-dir /build/io -R "^(kv_cluster_simulator_test|io_stub_tests|io_contract_tests|io_node_dataplane_tests)$" --no-tests=error --output-on-failure
           '
 
       - name: Verify four concurrent RoCE clients against MemoryIoBackend
@@ -148,29 +129,40 @@ jobs:
         timeout-minutes: 14
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh nodes
 
-      - name: Build simulator and control-plane tests
-        if: ${{ inputs.build }}
-        run: |
-          docker exec -w /work "$CONTAINER" \
-            kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+      - name: Build Agent suites
+        id: agent_build
+        if: env.FULL == 'true'
+        run: docker exec "$CONTAINER" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
 
-      - name: Check the build outputs
-        if: ${{ inputs.build }}
+      - name: Run smoke, functional, recovery and network in isolated containers
+        if: env.FULL == 'true'
+        timeout-minutes: 25
         run: |
-          docker exec "$CONTAINER" bash -c '
-            set -e
-            ls -l /build/agent/lib
-            ls -l /build/agent/bin
-            ls -l /build/simulator/bin
-            test -f /build/agent/lib/libkv_agent.so
-            test -x /build/agent/bin/kv-osd-agent-smoke
-            echo "build outputs present"
-          '
+          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
+            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports"
 
-      - name: Verify Soft-RoCE in the container
+      - name: Run concurrency suite
+        if: ${{ !cancelled() && env.FULL == 'true' && steps.agent_build.outcome == 'success' }}
+        timeout-minutes: 30
         run: |
-          docker exec -e RXE_DEV -e RXE_IP -w /work "$CONTAINER" \
-            kv_semantics/scripts/exp-soft-roce/container-verify-rdma.sh
+          docker run --rm --init --network none \
+            -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results -e KV_CASE_REPEATS=3 \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
+            kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator concurrency
+
+      - name: Collect RXE diagnostics on failure
+        if: failure()
+        timeout-minutes: 1
+        run: |
+          uname -r
+          lsmod | grep -E '^(rdma_rxe|ib_uverbs|ib_core)' || true
+          rdma link show "$RXE_DEV/1" || true
+          ip -s addr show dev "$RXE_IFACE" || true
+          for gid in /sys/class/infiniband/"$RXE_DEV"/ports/1/gids/*; do
+            [[ -r "$gid" ]] && echo "GID ${gid##*/}: $(cat "$gid")"
+          done
+          docker exec "$CONTAINER" ibv_devinfo -d "$RXE_DEV" || true
 
       - name: Cleanup
         if: always()
