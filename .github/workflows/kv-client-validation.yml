@@ -42,7 +42,36 @@ env:
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
 
 jobs:
+  unit:
+    name: IO Stub and simulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ make libgtest-dev nlohmann-json3-dev
+
+      - name: Configure
+        run: cmake -S kv_semantics/tests/simulator -B build -DKV_DATAPLANE_STUB=ON
+
+      - name: Run IO Stub and protocol contract tests
+        run: |
+          cmake --build build --parallel 4 --target io_stub_tests io_contract_tests
+          ctest --test-dir build -R '^(io_stub_tests|io_contract_tests)$' --no-tests=error --output-on-failure
+
+      - name: Run simulator and node process tests
+        run: |
+          cmake --build build --parallel 4 --target kv_cluster_simulator_test io_node_dataplane_tests io_provider
+          ctest --test-dir build -R '^(kv_cluster_simulator_test|io_node_dataplane_tests)$' --no-tests=error --output-on-failure
+
   kvclient:
+    needs: unit
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'exp/kv-soft-roce')
     name: KVClient Socket and Soft-RoCE
     runs-on: ubuntu-24.04
@@ -114,12 +143,11 @@ jobs:
             cmake --build /build/client --parallel 4 --target kv_client
           '
 
-      - name: Build both transports and verify Socket IO
+      - name: Build Socket and RoCE integration tests
         run: |
           docker exec "$CONTAINER" bash -ec '
             cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_KV_CLIENT_LIB=/build/client/libkv_client.so -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
-            cmake --build /build/io --parallel 4 --target node_transport_test kv_cluster_simulator_test io_stub_tests io_contract_tests io_node_dataplane_tests io_provider
-            ctest --test-dir /build/io -R "^(kv_cluster_simulator_test|io_stub_tests|io_contract_tests|io_node_dataplane_tests)$" --no-tests=error --output-on-failure
+            cmake --build /build/io --parallel 4 --target node_transport_test
           '
 
       - name: Verify four concurrent RoCE clients against MemoryIoBackend
@@ -133,12 +161,12 @@ jobs:
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/build-kv-agent.sh /build/agent
 
-      - name: Route RoCE IO using a KVClientAgent snapshot from MON
-        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh view
-
       - name: Verify KVNode lifecycle with real MON, Agent and both transports
         timeout-minutes: 14
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh nodes
+
+      - name: Route RoCE IO using a KVClientAgent snapshot from MON
+        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh view
 
       - name: Collect RXE diagnostics on failure
         if: failure()
@@ -161,32 +189,8 @@ jobs:
           sudo ip link del "${RXE_IFACE:-rxe-veth0}" 2>/dev/null || true
           echo "cleanup done"
 
-  unit:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_name != 'exp/kv-soft-roce')
-    name: io stub core unit tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cmake g++ make libgtest-dev nlohmann-json3-dev
-
-      - name: Configure
-        run: cmake -S kv_semantics/tests/simulator -B build -DKV_DATAPLANE_STUB=ON
-
-      - name: Build
-        run: cmake --build build -j4
-
-      - name: Run io stub unit tests
-        run: ctest --test-dir build -L io-stub --no-tests=error --output-on-failure
-
   legacy-adapter:
+    needs: unit
     if: inputs.legacy_adapter
     runs-on: ubuntu-24.04
     timeout-minutes: 45
