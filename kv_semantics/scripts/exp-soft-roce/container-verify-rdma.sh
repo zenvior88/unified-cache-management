@@ -29,8 +29,8 @@ echo "--- ip -br addr ---"
 ip -br addr
 echo "--- show_gids ---"
 show_gids 2>&1 || true
-echo "--- ibv_devinfo $DEV -v ---"
-ibv_devinfo "$DEV" -v 2>&1 | head -80
+echo "--- ibv_devinfo -d $DEV -v ---"
+ibv_devinfo -d "$DEV" -v 2>&1 | head -80
 
 section "select the GID of $DEV that carries $IP"
 GID_INDEX=""
@@ -38,14 +38,14 @@ if command -v show_gids >/dev/null 2>&1; then
     GID_INDEX=$(show_gids | awk -v ip="$IP" '{ for (i = 1; i <= NF; i++) if ($i == ip) { print $3; exit } }')
 fi
 if [ -z "$GID_INDEX" ]; then
-    GID_INDEX=$(ibv_devinfo "$DEV" -v 2>/dev/null | awk -v ip="::ffff:$IP" '
+    GID_INDEX=$(ibv_devinfo -d "$DEV" -v 2>/dev/null | awk -v ip="::ffff:$IP" '
         /GID\[/ { line = $0; gsub(/[ \t]/, "", line); if (index(line, ip)) { match($0, /GID\[[0-9]+\]/); s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); print s; exit } }')
 fi
 if [ -z "$GID_INDEX" ]; then
     echo "FATAL: no GID for $IP on $DEV"
     exit 1
 fi
-GID_VALUE=$(ibv_devinfo "$DEV" -v 2>/dev/null | sed -n "s/.*GID\[ *${GID_INDEX}\]: *//p" | head -1)
+GID_VALUE=$(ibv_devinfo -d "$DEV" -v 2>/dev/null | sed -n "s/.*GID\[ *${GID_INDEX}\]: *//p" | head -1)
 echo "device=$DEV ip=$IP gid_index=$GID_INDEX gid=$GID_VALUE"
 
 RESULTS=()

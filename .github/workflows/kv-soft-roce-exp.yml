@@ -59,6 +59,9 @@ jobs:
                 -v "$RUNNER_TEMP/kv-build:/build")
           shopt -s nullglob
           for dev in /dev/infiniband/*; do
+            # Only character device nodes can be passed with --device; the
+            # by-ibdev and by-path entries are directories of symlinks.
+            [ -c "$dev" ] || continue
             echo "passing through $dev"
             args+=(--device "$dev")
           done

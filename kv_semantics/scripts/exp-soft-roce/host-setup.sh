@@ -12,9 +12,10 @@
 # and its external connectivity are left untouched.
 #
 # Two independent processes inside the same container talk to each other over
-# rxe0 using the device's own address, which needs the rdma_rxe loopback
-# parameter (rxe_loopback=1). Without it a packet whose destination is a local
-# address never reaches the RXE datapath.
+# rxe0 using the device's own address. Since the destination is a local address,
+# the RDMA core resolves the destination MAC to the source device's own MAC and
+# rdma_rxe loops the packet back into its own receive path, so no extra module
+# parameter is needed (older kernels needed rdma_rxe rxe_loopback=1).
 set -uo pipefail
 
 RXE_DEV=${RXE_DEV:-rxe0}
@@ -56,7 +57,8 @@ if modinfo -F parm rdma_rxe 2>/dev/null | tr ' ' '\n' | grep -qx rxe_loopback; t
     echo "loading rdma_rxe with rxe_loopback=1"
     sudo modprobe rdma_rxe rxe_loopback=1 || fail "modprobe rdma_rxe rxe_loopback=1 failed"
 else
-    echo "WARNING: this rdma_rxe has no rxe_loopback parameter"
+    echo "this rdma_rxe has no rxe_loopback parameter; loopback is decided by the"
+    echo "resolved destination MAC, which is the device's own MAC for a local address"
     sudo modprobe rdma_rxe || fail "modprobe rdma_rxe failed"
 fi
 
@@ -98,7 +100,7 @@ ping -c 2 -W 2 "$RXE_PEER_IP" || fail "veth pair is not usable"
 echo "===== host-side view of the device ====="
 rdma link show
 ibv_devices
-ibv_devinfo "$RXE_DEV" -v | head -60
+ibv_devinfo -d "$RXE_DEV" -v | head -60
 
 # Hand the values to the later workflow steps.
 if [ -n "${GITHUB_ENV:-}" ]; then
