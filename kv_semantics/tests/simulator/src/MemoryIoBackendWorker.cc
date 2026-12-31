@@ -93,17 +93,6 @@ constexpr int kBacklog = 16;
 // Bounds the wait for a connection, so the accept loop notices the stop flag.
 constexpr int kAcceptWaitMs = 100;
 
-io::Endpoint EndpointOf(const std::string& address)
-{
-    const auto colon = address.rfind(':');
-    if (colon == std::string::npos) {
-        throw std::invalid_argument("an endpoint is ip:port, not " + address);
-    }
-    const auto port = std::stoul(address.substr(colon + 1));
-    if (port > 0xFFFF) { throw std::invalid_argument("port out of range in " + address); }
-    return {address.substr(0, colon), static_cast<std::uint16_t>(port)};
-}
-
 // The node table key the backend builds from an endpoint.
 io::MemoryIoBackend::NodeTable NodeTableOf(const io::Endpoint& endpoint, std::uint32_t id)
 {
@@ -385,7 +374,7 @@ int main(int argc, char** argv)
     try {
         const auto init = detail::receivePacket(control, -1);
         if (init.is_null()) { throw std::runtime_error("no init packet on the control channel"); }
-        Listener listener(EndpointOf(init.at("address").get<std::string>()));
+        Listener listener(detail::EndpointOf(init.at("address").get<std::string>()));
         const auto store = init.contains("store") && init.at("store").is_string()
                                ? init.at("store").get<std::string>()
                                : std::string{};

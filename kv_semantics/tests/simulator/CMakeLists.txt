@@ -64,7 +64,7 @@ if(KV_ROCE_CLIENT_ROOT)
         ${roce_src}/roce_wire.cc ${roce_src}/roce_tcp_channel.cc)
     target_include_directories(kv-roce-worker PRIVATE
         ${KV_ROCE_CLIENT_ROOT}/include ${KV_ROCE_CLIENT_ROOT}/src ${KV_ROCE_CLIENT_ROOT}/src/common)
-    target_link_libraries(kv-roce-worker PRIVATE kv_io_stub Threads::Threads ${IBVERBS_LIBRARY})
+    target_link_libraries(kv-roce-worker PRIVATE kv_io_control kv_process Threads::Threads ${IBVERBS_LIBRARY})
 endif()
 
 include(CTest)
@@ -176,6 +176,13 @@ if(BUILD_TESTING)
             DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
             DEPENDS kv-memory-io-backend-worker simulator_fake_agent
             LABELS io-stub TIMEOUT 120)
+
+        if(TARGET kv-roce-worker)
+            add_executable(node_transport_test tests/node_transport_test.cc)
+            target_link_libraries(node_transport_test PRIVATE kv_cluster_simulator kv_process
+                kv_socket_frame kv_io_stub GTest::Main)
+            add_dependencies(node_transport_test kv-roce-worker kv-memory-io-backend-worker)
+        endif()
 
         add_library(io_provider STATIC
             adapter/StubTransProvider.cc

@@ -33,6 +33,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include "KVDataPlane.h"
 #include "KVNode.h"
 #include "SyncPoint.h"
 
@@ -66,6 +67,10 @@ struct KVClusterConfig {
     double shutdown_timeout = 5;
     double convergence_timeout = 120;
     double poll_interval = 0.4;
+    // Explicit addresses must already exist on this host. Never invent an external IP.
+    std::vector<std::string> node_ips;
+    DataTransport transport = DataTransport::Socket;
+    std::string roce_device;
 };
 
 class KVGroup {

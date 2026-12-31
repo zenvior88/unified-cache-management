@@ -52,6 +52,8 @@ class Process;
 // The serving relation is frozen at the last declaration: nothing changes it
 // while the Agent is down, so a client that still routes with a cached view
 // keeps reaching the namespaces the node served when the view stopped moving.
+enum class DataTransport { Socket, Roce };
+
 class KVDataPlane {
 public:
     // Distance of the data port from the control port of the node.
@@ -65,6 +67,8 @@ public:
         std::filesystem::path root;
         double shutdownTimeout = 5;
         double requestTimeout = 20;
+        DataTransport transport = DataTransport::Socket;
+        std::string roceDevice;
     };
 
     explicit KVDataPlane(Config config);
@@ -74,7 +78,7 @@ public:
 
     // True when the build produced the worker executable next to the test
     // binary. A build without -DKV_DATAPLANE_STUB=ON has no data plane.
-    static bool Available();
+    static bool Available(DataTransport transport = DataTransport::Socket);
 
     int Id() const { return config_.id; }
     const std::string& Ip() const { return config_.ip; }

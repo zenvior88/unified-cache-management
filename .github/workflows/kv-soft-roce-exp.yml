@@ -123,7 +123,7 @@ jobs:
         run: |
           docker exec "$CONTAINER" bash -ec '
             cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
-            cmake --build /build/io --parallel 4 --target kv-roce-worker io_stub_tests io_node_dataplane_tests io_provider
+            cmake --build /build/io --parallel 4 --target node_transport_test io_stub_tests io_node_dataplane_tests io_provider
             ctest --test-dir /build/io -R "^io_(stub|node_dataplane)_tests$" --no-tests=error --output-on-failure
           '
 
@@ -134,10 +134,13 @@ jobs:
         run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh recover
 
       - name: Build Agent and smoke tools
-        if: ${{ inputs.build }}
         run: |
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Verify KVNode lifecycle with real MON, Agent and both transports
+        timeout-minutes: 14
+        run: docker exec -e RXE_NODES -e RXE_DEV -e RXE_IP "$CONTAINER" kv_semantics/scripts/exp-soft-roce/container-kv-rxe.sh nodes
 
       - name: Build simulator and control-plane tests
         if: ${{ inputs.build }}

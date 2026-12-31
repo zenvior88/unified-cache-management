@@ -5,6 +5,7 @@
 // Each session owns its QP and staging MR. Storage survives reconnects.
 #include <algorithm>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -20,6 +21,8 @@
 #include <thread>
 #include <vector>
 #include "detail/MemoryIoBackend.h"
+#include "detail/Process.h"
+#include "detail/WorkerControl.h"
 #include "kv_types.h"
 #include "provider/cpu_roce/roce_tcp_channel.h"
 #include "provider/cpu_roce/roce_wire.h"
@@ -29,6 +32,7 @@ using namespace kvclient::roce;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 namespace io = sim::io;
+namespace detail = sim::detail;
 using io::Opcode;
 static_assert(kv::kCacheKeySizeBytes == io::kKeyBytes);
 constexpr unsigned kDepth = 32;
@@ -102,7 +106,7 @@ public:
     {
     }
 
-    void Open(const char* address, const char* device, unsigned index)
+    void Open(const char* address, const char* device, int index = -1)
     {
         in_addr ip{};
         Check(inet_pton(AF_INET, address, &ip) == 1 && ip.s_addr != INADDR_ANY,
@@ -123,10 +127,22 @@ public:
                   port.gid_tbl_len > static_cast<int>(index),
               "invalid RoCE port or GID index");
         ibv_gid gid{};
-        CheckRc(ibv_query_gid(ctx_.get(), 1, index, &gid), "ibv_query_gid");
+
         std::array<std::uint8_t, 16> expected{};
         expected[10] = expected[11] = 0xff;
         std::memcpy(expected.data() + 12, &ip, 4);
+        // A managed node selects its GID from the exact address registered with MON.
+        if (index < 0) {
+            for (int i = 0; i < port.gid_tbl_len && i <= 255; ++i) {
+                if (!ibv_query_gid(ctx_.get(), 1, i, &gid) &&
+                    !std::memcmp(gid.raw, expected.data(), 16)) {
+                    index = i;
+                    break;
+                }
+            }
+        }
+        Check(index >= 0, "no GID matches node IPv4");
+        CheckRc(ibv_query_gid(ctx_.get(), 1, index, &gid), "ibv_query_gid");
         Check(std::memcmp(gid.raw, expected.data(), 16) == 0, "source IPv4 and GID differ");
         std::memcpy(local_.gid, gid.raw, 16);
         index_ = index;
@@ -162,15 +178,25 @@ public:
         for (unsigned i = 0; i < kDepth; ++i) { PostReceive(i); }
     }
 
-    void Run(TcpChannel& listener, bool dropStoreReply)
+    template <class Service>
+    bool Run(TcpChannel& listener, bool dropStoreReply, Service service)
     {
         std::string error;
         TcpChannel socket;
-        Check(TcpChannel::Accept(listener, 60000, socket, error));
-        if (!dropStoreReply) { listener.Close(); }
+        const auto acceptDeadline = Clock::now() + 60s;
+        for (;;) {
+            if (!service()) return false;
+            const auto status = TcpChannel::Accept(listener, 50, socket, error);
+            if (status.code != kv::StatusCode::TIMEOUT) {
+                Check(status);
+                break;
+            }
+            if (dropStoreReply) Check(Clock::now() < acceptDeadline, "accept timed out");
+        }
         Handshake(socket);
         auto deadline = Clock::now() + 60s;
         for (;;) {
+            if (!service()) return false;
             ibv_wc wc{};
             if (Poll(receive_.get(), IBV_WC_RECV, wc)) {
                 Check(wc.wr_id < kDepth && wc.byte_len <= kSlotBytes, "invalid receive completion");
@@ -184,10 +210,10 @@ public:
             std::uint8_t first{};
             auto status = socket.RecvAll(&first, 1, 1, error);
             if (status.code == kv::StatusCode::TIMEOUT) { continue; }
-            if (status.code == kv::StatusCode::CONNECTION_ERROR) { return; }
+            if (status.code == kv::StatusCode::CONNECTION_ERROR) { return true; }
             Check(status);
             Receive(socket, kWireCmdDisconnect, &first);
-            return;
+            return true;
         }
     }
 
@@ -411,6 +437,48 @@ private:
     std::unique_ptr<ibv_qp, decltype(&ibv_destroy_qp)> qp_{nullptr, ibv_destroy_qp};
 };
 
+// Serialize control operations with IO so snapshots see complete commands.
+bool ServiceControl(int fd, detail::WorkerControl& control)
+{
+    pollfd channel{fd, POLLIN, 0};
+    if (::poll(&channel, 1, 0) == 0) return true;
+    const auto request = detail::receivePacket(fd, -1);
+    if (request.is_null()) return false;
+    try {
+        detail::sendPacket(fd, {{"result", control.Apply(request)}});
+    } catch (const std::exception& error) {
+        detail::sendPacket(fd, {{"error", error.what()}});
+    }
+    return true;
+}
+
+void RunManaged(int fd)
+{
+    const auto init = detail::receivePacket(fd, -1);
+    const auto id = init.at("id").get<std::uint32_t>();
+    const auto device = init.at("device").get<std::string>();
+    const auto endpoint = detail::EndpointOf(init.at("address").get<std::string>());
+    io::MemoryIoBackend backend({{io::EndpointKey(endpoint), id}},
+                                std::make_unique<io::MemoryIoStore>(kValueBytes));
+    const auto handle = backend.Connect(endpoint);
+    detail::WorkerControl control(id, endpoint, backend);
+    TcpChannel listener;
+    std::string error;
+    Check(TcpChannel::Listen(endpoint.ip, endpoint.port, 1, listener, error));
+    bool ready = false;
+    for (;;) {
+        Stats stats;
+        Session peer(stats, backend, handle);
+        peer.Open(endpoint.ip.c_str(), device.c_str());
+        if (!ready) {
+            detail::sendPacket(fd, {{"result", true}});
+            ready = true;
+        }
+        if (!peer.Run(listener, false, [&] { return ServiceControl(fd, control); })) break;
+    }
+    backend.Disconnect({handle});
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -418,6 +486,10 @@ int main(int argc, char** argv)
     Stats stats;
     int rc = 0;
     try {
+        if (argc == 2) {
+            RunManaged(Parse(argv[1], INT32_MAX));
+            return 0;
+        }
         const bool recover = argc == 6 && std::string_view(argv[5]) == "--recover";
         Check(argc == 5 || recover, "usage: kv-roce-worker <ip> <port> <device> <gid> [--recover]");
         const auto port = Parse(argv[2], 65535);
@@ -436,12 +508,21 @@ int main(int argc, char** argv)
             Session peer(stats, backend, handle);
             peer.Open(argv[1], argv[3], Parse(argv[4], 255));
             if (!session) { std::cout << "READY " << argv[1] << ' ' << port << std::endl; }
-            peer.Run(listener, recover && !session);
+            const auto deadline = Clock::now() + 75s;
+            peer.Run(listener, recover && !session, [&] {
+                Check(Clock::now() < deadline, "standalone session timeout");
+                return true;
+            });
         }
         backend.Disconnect({handle});
         std::cout << "MemoryIoBackend commands=" << backend.Store().Requests().size()
                   << " remaining=" << backend.Store().CountForNode(1) << std::endl;
     } catch (const std::exception& e) {
+        if (argc == 2) {
+            try {
+                detail::sendPacket(std::atoi(argv[1]), {{"error", e.what()}});
+            } catch (...) {}
+        }
         std::cerr << "appliance error: " << e.what() << std::endl;
         rc = 1;
     }

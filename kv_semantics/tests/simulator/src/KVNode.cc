@@ -66,7 +66,7 @@ KVNode::KVNode(KVCluster& owner, int id, std::string address)
     const auto& config = cluster.config;
     dataPlane = std::make_unique<KVDataPlane>(
         KVDataPlane::Config{id, ip, config.port, cluster.directory->path, config.shutdown_timeout,
-                            config.request_timeout});
+                            config.request_timeout, config.transport, config.roce_device});
 }
 
 KVNode::~KVNode()
@@ -118,8 +118,16 @@ void KVNode::StartNode(bool markIn)
     // after a node level stop. An execution body level fault never brings it
     // back here: the Agent and the data plane are independent from then on.
     const bool bringDataPlane = nodeDown;
-    StartAgent(markIn);
-    if (bringDataPlane && KVDataPlane::Available()) { dataPlane->Start(); }
+    const auto transport = cluster.config.transport;
+    const bool startIO = bringDataPlane && !dataPlane->IsRunning() &&
+                         (transport == DataTransport::Roce || KVDataPlane::Available());
+    try {
+        if (startIO) dataPlane->Start();
+        StartAgent(markIn);
+    } catch (...) {
+        if (startIO) dataPlane->Stop();
+        throw;
+    }
     nodeDown = false;
 }
 

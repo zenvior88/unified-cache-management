@@ -34,7 +34,10 @@
 namespace sim {
 namespace {
 
-constexpr char kWorker[] = "kv-memory-io-backend-worker";
+const char* WorkerName(DataTransport transport)
+{
+    return transport == DataTransport::Roce ? "kv-roce-worker" : "kv-memory-io-backend-worker";
+}
 
 detail::Json Call(detail::Process& worker, double timeout, std::string_view op,
                   detail::Json fields = detail::Json::object())
@@ -63,10 +66,10 @@ KVDataPlane::KVDataPlane(Config config) : config_(std::move(config))
 
 KVDataPlane::~KVDataPlane() = default;
 
-bool KVDataPlane::Available()
+bool KVDataPlane::Available(DataTransport transport)
 {
     std::error_code error;
-    return std::filesystem::exists(detail::resources() / kWorker, error);
+    return std::filesystem::exists(detail::resources() / WorkerName(transport), error);
 }
 
 std::uint16_t KVDataPlane::DataPort() const
@@ -89,20 +92,17 @@ detail::Process& KVDataPlane::Worker()
 void KVDataPlane::Start()
 {
     if (IsRunning()) { return; }
-    if (!Available()) {
-        throw std::runtime_error("Missing " + std::string(kWorker) +
-                                 ": build with -DKV_DATAPLANE_STUB=ON");
-    }
-    const std::vector<std::string> argv{(detail::resources() / kWorker).string()};
+    const auto name = WorkerName(config_.transport);
+    if (!Available(config_.transport)) throw std::runtime_error(std::string("Missing ") + name);
+    const std::vector<std::string> argv{(detail::resources() / name).string()};
     auto child =
         std::make_unique<detail::Process>(config_.root, "dataplane-" + std::to_string(config_.id),
                                           argv, config_.shutdownTimeout, true);
-    child->call(
-        {
-            {"id",      config_.id},
-            {"address", Address() }
-    },
-        config_.requestTimeout);
+    detail::Json init = {{"id", config_.id}, {"address", Address()}};
+    if (config_.transport == DataTransport::Roce) {
+        init["device"] = config_.roceDevice;
+    }
+    child->call(init, config_.requestTimeout);
     worker_ = std::move(child);
     if (!served_.empty()) { Serve(served_); }
 }

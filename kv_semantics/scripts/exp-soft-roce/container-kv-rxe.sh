@@ -2,8 +2,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
-dir=$(mktemp -d)
-trap 'jobs -pr | xargs -r kill 2>/dev/null || true; wait; cat "$dir"/*.log' EXIT
 gid() {
     local ip=$1 index hex file
     IFS=. read -r a b c d <<<"$ip"
@@ -20,6 +18,19 @@ gid() {
     return 1
 }
 client=$(gid "$RXE_IP")
+if [[ $1 == nodes ]]; then
+    export RXE_CLIENT_GID="$client" KV_RXE_CLIENT=/build/client/kvclient_rxe_client
+    export KV_AGENT_LIBRARY=/build/agent/lib/libkv_agent.so
+    export LD_LIBRARY_PATH="/build/agent/lib:${LD_LIBRARY_PATH:-}"
+    export KV_AGENT_CASE=1 KV_AUTO_MARK_IN=false KV_CEPH_PROFILE=fast
+    for transport in Socket Roce; do
+        timeout -k 10 360 kv_semantics/scripts/ceph/run-with-ceph-mon.sh \
+            /build/io/bin/node_transport_test --gtest_filter="NodeTransport.$transport"
+    done
+    exit 0
+fi
+dir=$(mktemp -d)
+trap 'jobs -pr | xargs -r kill 2>/dev/null || true; wait; cat "$dir"/*.log' EXIT
 read -ra nodes <<<"$RXE_NODES"
 pids=()
 mode=()

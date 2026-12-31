@@ -41,6 +41,8 @@
 
 namespace sim::detail {
 
+io::Endpoint EndpointOf(const std::string& address);
+
 // Names used by the worker and its clients for opcodes and keys.
 std::string OpcodeName(io::Opcode opcode);
 io::ViolationRecord ViolationFromJson(const nlohmann::json& item);

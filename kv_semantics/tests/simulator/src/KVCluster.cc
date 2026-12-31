@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
+#include <ifaddrs.h>
 #include <set>
 #include "detail/AgentCommand.h"
 #include "detail/CephAdminAdapter.h"
@@ -44,7 +45,25 @@ uint32_t ParseLoopbackAddress(const std::string& ip)
 }  // namespace
 KVCluster::KVCluster(KVClusterConfig options) : config(std::move(options))
 {
-    ParseLoopbackAddress(config.first_node_ip);
+    if (config.transport == DataTransport::Roce &&
+        (config.roce_device.empty() || config.node_ips.empty()))
+        throw std::invalid_argument("RoCE requires a device and explicit node addresses");
+    if (config.node_ips.empty()) {
+        ParseLoopbackAddress(config.first_node_ip);
+    } else {
+        ifaddrs* list = nullptr;
+        if (getifaddrs(&list)) throw std::runtime_error("Cannot enumerate local addresses");
+        std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> guard(list, freeifaddrs);
+        std::set<std::string> local;
+        for (auto* it = list; it; it = it->ifa_next) {
+            if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+            const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+            char ip[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &address->sin_addr, ip, sizeof ip)) local.insert(ip);
+        }
+        for (const auto& ip : config.node_ips)
+            if (!local.erase(ip)) throw std::invalid_argument("Duplicate or non-local node IP: " + ip);
+    }
     if (config.port <= 0 || config.port > 65535 || !config.heartbeat_interval)
         throw std::invalid_argument("Invalid port or heartbeat");
     for (double seconds :
@@ -68,11 +87,25 @@ detail::CephAdminAdapter& KVCluster::Admin()
 
 KVNode& KVCluster::AddNode()
 {
-    auto base = ParseLoopbackAddress(config.first_node_ip);
-    if (base + nextNode >= 0x7fffffff) throw std::out_of_range("Loopback range exhausted");
-    in_addr addr{htonl(base + nextNode)};
-    char ip[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &addr, ip, sizeof ip)) throw std::runtime_error("Invalid node IP");
+    std::string ip;
+    if (config.node_ips.empty()) {
+        auto base = ParseLoopbackAddress(config.first_node_ip);
+        if (base + nextNode >= 0x7fffffff) throw std::out_of_range("Loopback range exhausted");
+        in_addr addr{htonl(base + nextNode)};
+        char text[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &addr, text, sizeof text)) throw std::runtime_error("Invalid node IP");
+        ip = text;
+    } else {
+        std::set<std::string> used;
+        for (const auto& item : nodes) used.insert(item.second->Ip());
+        for (const auto& candidate : config.node_ips) {
+            if (!used.count(candidate)) {
+                ip = candidate;
+                break;
+            }
+        }
+        if (ip.empty()) throw std::out_of_range("No free node address");
+    }
     auto node = std::unique_ptr<KVNode>(new KVNode(*this, nextNode, ip));
     auto& result = *nodes.emplace(nextNode, std::move(node)).first->second;
     ++nextNode;

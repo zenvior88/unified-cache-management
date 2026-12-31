@@ -34,6 +34,17 @@
 
 namespace sim::detail {
 
+io::Endpoint EndpointOf(const std::string& address)
+{
+    const auto colon = address.rfind(':');
+    if (colon == std::string::npos) {
+        throw std::invalid_argument("an endpoint is ip:port, not " + address);
+    }
+    const auto port = std::stoul(address.substr(colon + 1));
+    if (port > 0xFFFF) { throw std::invalid_argument("port out of range in " + address); }
+    return {address.substr(0, colon), static_cast<std::uint16_t>(port)};
+}
+
 namespace {
 
 io::Opcode OpcodeFromName(std::string_view name)
