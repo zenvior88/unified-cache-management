@@ -155,13 +155,21 @@ if command -v rping >/dev/null 2>&1; then
     echo "rping -h exit=$?"
     head -20 /tmp/rping-help.log
     echo "--- rping server probe, bound to $IP ---"
-    timeout 5 stdbuf -o0 -e0 rping -s -a "$IP" -p 18520 -v > /tmp/rping-probe.log 2>&1
+    timeout 5 stdbuf -o0 -e0 rping -s -a "$IP" -p 18520 -d > /tmp/rping-probe.log 2>&1
     echo "rping probe exit=$? (124 means it was still running after 5s)"
     cat /tmp/rping-probe.log
     echo "--- rping server probe, no source address ---"
-    timeout 5 stdbuf -o0 -e0 rping -s -p 18521 -v > /tmp/rping-probe2.log 2>&1
+    timeout 5 stdbuf -o0 -e0 rping -s -p 18521 -d > /tmp/rping-probe2.log 2>&1
     echo "rping probe exit=$? (124 means it was still running after 5s)"
     cat /tmp/rping-probe2.log
+    echo "--- other RDMA CM tools in the image ---"
+    for tool in rdma_server rdma_client ucmatose udpping rstream mckey; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            echo "$tool: $(command -v "$tool")"
+        else
+            echo "$tool: MISSING"
+        fi
+    done
     run_pair rping 18516 \
         stdbuf -o0 -e0 rping -s -a "$IP" -p 18516 -C 5 -S 1024 -v \
         :: \
