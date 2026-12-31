@@ -1,0 +1,68 @@
+name: KV Agent and client validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/kv-develop-validation]
+  pull_request:
+    branches: [develop]
+    paths:
+      - .github/workflows/kv-agent-validation.yml
+      - kv_semantics/agent/**
+      - kv_semantics/scripts/**
+      - kv_semantics/tests/simulator/**
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build official Agent and test simulator IO
+        run: |
+          mkdir "$RUNNER_TEMP/kv-build"
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" "$IMAGE" bash -ec '
+              kv_semantics/scripts/build-kv-agent.sh /build/agent
+              cmake -S kv_semantics/tests/simulator -B /build/simulator
+              cmake --build /build/simulator --parallel 4
+              ctest --test-dir /build/simulator --no-tests=error -V
+            '
+
+      - name: Verify Agent OSDMap and export demo view
+        run: |
+          docker run --rm --init --network none -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" -e KV_VIEW_OUTPUT=/build/demo.view \
+            "$IMAGE" kv_semantics/scripts/run-kv-agent-smoke.sh /build/agent
+          cat "$RUNNER_TEMP/kv-build/demo.view"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: aisakaki/unified-cache-management
+          ref: bb628a7043794836ed150c884cbba80365c95409
+          path: client-source
+          persist-credentials: false
+
+      - name: Build KVClient without hardware providers
+        working-directory: client-source/kv_semantics
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libfmt-dev libspdlog-dev zlib1g-dev
+          cmake -S . -B build -DDOWNLOAD_DEPENDENCE=OFF
+          cmake --build build --parallel 4 --target kvclient_roundtrip
+
+      - name: Run KVClient with FAKE storage and static and OSDMap-derived views
+        working-directory: client-source/kv_semantics
+        run: |
+          timeout 30 build/kvclient_roundtrip examples/host.cfg
+          printf '%s\n' provider.type=FAKE role=Master view.mode=1 \
+            "view.file=$RUNNER_TEMP/kv-build/demo.view" > build/dynamic.cfg
+          timeout 30 build/kvclient_roundtrip build/dynamic.cfg
