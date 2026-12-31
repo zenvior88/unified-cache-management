@@ -1,56 +1,10 @@
 name: UCM Documentation · Check RTD build
 
 on:
-  pull_request:
-    paths:
-      - docs/docs-site/**
-      - .github/release/**
-      - .github/actionlint.yaml
-      - .pre-commit-config.yaml
-      - pyproject.toml
-      - setup.py
-      - version.ini
-      - requirements-build.txt
-      - .github/workflows/release*.yml
-      - .github/workflows/nightly-cleanup.yml
-      - .github/workflows/cleanup-ucm-release.yml
-      - .github/workflows/_build*.yml
-      - .github/workflows/sync-builders.yml
-      - .github/workflows/ucm-build-bot.yml
-      - .github/workflows/pull-request.yml
-      - .github/workflows/push-check.yml
-      - .github/workflows/lint-and-test.yml
-      - .github/workflows/_probe-runtime.yml
-      - .github/workflows/_native-wheel-gate.yml
-      - .github/actions/**
-      - scripts/materialize_version.py
-      - .readthedocs.yaml
-      - .github/workflows/docs-check.yml
-  push:
-    paths:
-      - docs/docs-site/**
-      - .github/release/**
-      - .github/actionlint.yaml
-      - .pre-commit-config.yaml
-      - pyproject.toml
-      - setup.py
-      - version.ini
-      - requirements-build.txt
-      - .github/workflows/release*.yml
-      - .github/workflows/nightly-cleanup.yml
-      - .github/workflows/cleanup-ucm-release.yml
-      - .github/workflows/_build*.yml
-      - .github/workflows/sync-builders.yml
-      - .github/workflows/ucm-build-bot.yml
-      - .github/workflows/pull-request.yml
-      - .github/workflows/push-check.yml
-      - .github/workflows/lint-and-test.yml
-      - .github/workflows/_probe-runtime.yml
-      - .github/workflows/_native-wheel-gate.yml
-      - .github/actions/**
-      - scripts/materialize_version.py
-      - .readthedocs.yaml
-      - .github/workflows/docs-check.yml
+  # Experiment branch exp/kv-soft-roce only: this branch changes workflow files
+  # to run the Soft-RoCE experiment, so the documentation and release contract
+  # suites must not be triggered by its pushes. The formal branches keep the
+  # original pull_request and push triggers.
   workflow_dispatch:
 
 permissions:
