@@ -148,12 +148,16 @@ run_pair rc_send_recv 18515 \
 
 section "2. RDMA CM: rping (two processes)"
 if command -v rping >/dev/null 2>&1; then
-    echo "--- rping server probe on a spare port ---"
-    timeout 5 rping -s -a "$IP" -p 18520 -v 2>&1 | head -30 || true
+    # rping writes to a pipe or a file here, so its stdout is block buffered and
+    # a killed server would leave no trace. stdbuf keeps the probe readable.
+    echo "--- rping server probe, bound to $IP ---"
+    timeout 5 stdbuf -o0 -e0 rping -s -a "$IP" -p 18520 -v 2>&1 | head -30 || true
+    echo "--- rping server probe, no source address ---"
+    timeout 5 stdbuf -o0 -e0 rping -s -p 18521 -v 2>&1 | head -30 || true
     run_pair rping 18516 \
-        rping -s -a "$IP" -p 18516 -C 5 -S 1024 -v \
+        stdbuf -o0 -e0 rping -s -a "$IP" -p 18516 -C 5 -S 1024 -v \
         :: \
-        rping -c -a "$IP" -p 18516 -C 5 -S 1024 -v
+        stdbuf -o0 -e0 rping -c -a "$IP" -p 18516 -C 5 -S 1024 -v
 else
     echo "rping is not installed"
     RESULTS+=("rping=SKIP")
