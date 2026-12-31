@@ -59,7 +59,7 @@ detail::Json Page(detail::Process& worker, double timeout, std::string_view op, 
 
 KVDataPlane::KVDataPlane(Config config) : config_(std::move(config))
 {
-    if (config_.controlPort <= 0 || config_.controlPort + kDataPortOffset > 0xFFFF) {
+    if (config_.controlPort <= 0 || config_.controlPort > 0xFFFF - kDataPortOffset) {
         throw std::invalid_argument("Invalid control port for a data plane");
     }
 }

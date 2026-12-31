@@ -38,8 +38,10 @@ namespace detail {
 class Process;
 }
 
+enum class DataTransport { Socket, Roce };
+
 // The data-plane execution body of a node: one process that owns the KV engine
-// of that node, reachable over a data socket and over a JSON control channel.
+// of that node, with a Socket or RoCE transport and a JSON control channel.
 // It is not a node of its own: it shares the id and the IP of the node it
 // belongs to, and answers on the data port next to the control port of that
 // node.
@@ -52,8 +54,6 @@ class Process;
 // The serving relation is frozen at the last declaration: nothing changes it
 // while the Agent is down, so a client that still routes with a cached view
 // keeps reaching the namespaces the node served when the view stopped moving.
-enum class DataTransport { Socket, Roce };
-
 class KVDataPlane {
 public:
     // Distance of the data port from the control port of the node.
@@ -77,7 +77,7 @@ public:
     KVDataPlane& operator=(const KVDataPlane&) = delete;
 
     // True when the build produced the worker executable next to the test
-    // binary. A build without -DKV_DATAPLANE_STUB=ON has no data plane.
+    // binary. RoCE additionally requires the optional verbs build.
     static bool Available(DataTransport transport = DataTransport::Socket);
 
     int Id() const { return config_.id; }

@@ -5,16 +5,17 @@
 // Each session owns its QP and staging MR. Storage survives reconnects.
 #include <algorithm>
 #include <arpa/inet.h>
-#include <poll.h>
 #include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <endian.h>
 #include <infiniband/verbs.h>
 #include <iostream>
 #include <memory>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -124,7 +125,7 @@ public:
         ibv_port_attr port{};
         CheckRc(ibv_query_port(ctx_.get(), 1, &port), "ibv_query_port");
         Check(port.state == IBV_PORT_ACTIVE && port.link_layer == IBV_LINK_LAYER_ETHERNET &&
-                  port.gid_tbl_len > static_cast<int>(index),
+                  port.gid_tbl_len > index,
               "invalid RoCE port or GID index");
         ibv_gid gid{};
 
@@ -183,7 +184,6 @@ public:
     {
         std::string error;
         TcpChannel socket;
-        const auto acceptDeadline = Clock::now() + 60s;
         for (;;) {
             if (!service()) return false;
             const auto status = TcpChannel::Accept(listener, 50, socket, error);
@@ -191,7 +191,6 @@ public:
                 Check(status);
                 break;
             }
-            if (dropStoreReply) Check(Clock::now() < acceptDeadline, "accept timed out");
         }
         Handshake(socket);
         auto deadline = Clock::now() + 60s;
@@ -441,13 +440,19 @@ private:
 bool ServiceControl(int fd, detail::WorkerControl& control)
 {
     pollfd channel{fd, POLLIN, 0};
-    if (::poll(&channel, 1, 0) == 0) return true;
+    const auto ready = ::poll(&channel, 1, 0);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) return true;
+    Check(ready > 0, "poll control channel failed");
     const auto request = detail::receivePacket(fd, -1);
     if (request.is_null()) return false;
     try {
-        detail::sendPacket(fd, {{"result", control.Apply(request)}});
+        detail::sendPacket(fd, {
+                                   {"result", control.Apply(request)}
+        });
     } catch (const std::exception& error) {
-        detail::sendPacket(fd, {{"error", error.what()}});
+        detail::sendPacket(fd, {
+                                   {"error", error.what()}
+        });
     }
     return true;
 }
@@ -458,8 +463,11 @@ void RunManaged(int fd)
     const auto id = init.at("id").get<std::uint32_t>();
     const auto device = init.at("device").get<std::string>();
     const auto endpoint = detail::EndpointOf(init.at("address").get<std::string>());
-    io::MemoryIoBackend backend({{io::EndpointKey(endpoint), id}},
-                                std::make_unique<io::MemoryIoStore>(kValueBytes));
+    io::MemoryIoBackend backend(
+        {
+            {io::EndpointKey(endpoint), id}
+    },
+        std::make_unique<io::MemoryIoStore>(kValueBytes));
     const auto handle = backend.Connect(endpoint);
     detail::WorkerControl control(id, endpoint, backend);
     TcpChannel listener;
@@ -471,7 +479,9 @@ void RunManaged(int fd)
         Session peer(stats, backend, handle);
         peer.Open(endpoint.ip.c_str(), device.c_str());
         if (!ready) {
-            detail::sendPacket(fd, {{"result", true}});
+            detail::sendPacket(fd, {
+                                       {"result", true}
+            });
             ready = true;
         }
         if (!peer.Run(listener, false, [&] { return ServiceControl(fd, control); })) break;
@@ -520,8 +530,11 @@ int main(int argc, char** argv)
     } catch (const std::exception& e) {
         if (argc == 2) {
             try {
-                detail::sendPacket(std::atoi(argv[1]), {{"error", e.what()}});
-            } catch (...) {}
+                detail::sendPacket(std::atoi(argv[1]), {
+                                                           {"error", e.what()}
+                });
+            } catch (...) {
+            }
         }
         std::cerr << "appliance error: " << e.what() << std::endl;
         rc = 1;

@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include <cstdlib>
+#include <gtest/gtest.h>
 #include <iostream>
 #include <sstream>
 #include <string>
-
-#include <gtest/gtest.h>
-
 #include "KVCluster.h"
 #include "detail/Process.h"
 #include "io_frames.h"
@@ -33,8 +31,9 @@ void VerifyIo(KVNode& node, DataTransport transport)
     if (transport == DataTransport::Roce) {
         detail::Directory root;
         detail::Process client(root.path, "client",
-            {Required("KV_RXE_CLIENT"), Required("RXE_IP"), endpoint.address,
-             std::to_string(endpoint.port), Required("RXE_CLIENT_GID"), "4096"}, 2);
+                               {Required("KV_RXE_CLIENT"), Required("RXE_IP"), endpoint.address,
+                                std::to_string(endpoint.port), Required("RXE_CLIENT_GID"), "4096"},
+                               2);
         const auto result = client.output(45);
         ASSERT_NE(result.find("RXE client PASS"), std::string::npos) << result;
         EXPECT_EQ(node.EntryCount(), 0u);
@@ -48,9 +47,8 @@ void VerifyIo(KVNode& node, DataTransport transport)
     const auto records = node.Requests(0, 1);
     ASSERT_EQ(records.size(), 1u);
     EXPECT_EQ(records.front().node, node.Id());
-    std::cout << "Verified osd." << node.Id() << " IP=" << node.Ip()
-              << " data_port=" << status.port << " agent_pid=" << node.Pid()
-              << " io_pid=" << node.DataPlane().Pid() << std::endl;
+    std::cout << "Verified osd." << node.Id() << " IP=" << node.Ip() << " data_port=" << status.port
+              << " agent_pid=" << node.Pid() << " io_pid=" << node.DataPlane().Pid() << std::endl;
 }
 
 void Exercise(DataTransport transport)
@@ -67,12 +65,15 @@ void Exercise(DataTransport transport)
 
     // StartAgent waits for MON to report the exact node IP, Agent port and UP/IN.
     cluster.Start();
-    for (int id : cluster.NodeIds()) ASSERT_NO_FATAL_FAILURE(VerifyIo(cluster.GetNode(id), transport));
+    for (int id : cluster.NodeIds())
+        ASSERT_NO_FATAL_FAILURE(VerifyIo(cluster.GetNode(id), transport));
 
     auto& node = cluster.GetNode(0);
     auto& data = node.DataPlane();
     const int worker = data.Pid();
+    const int initialAgent = node.Pid();
     node.RestartAgent();
+    ASSERT_NE(node.Pid(), initialAgent);
     ASSERT_EQ(data.Pid(), worker);
     ASSERT_FALSE(node.Requests(0, 1).empty());
     ASSERT_NO_FATAL_FAILURE(VerifyIo(node, transport));
@@ -81,11 +82,15 @@ void Exercise(DataTransport transport)
     data.Crash();
     ASSERT_TRUE(node.IsRunning());
     data.Start();
+    ASSERT_NE(data.Pid(), worker);
     ASSERT_EQ(node.Pid(), agent);
     ASSERT_TRUE(node.Requests(0, 1).empty());
     ASSERT_NO_FATAL_FAILURE(VerifyIo(node, transport));
 
+    const int restartedWorker = data.Pid();
     node.Restart();
+    ASSERT_NE(node.Pid(), agent);
+    ASSERT_NE(data.Pid(), restartedWorker);
     ASSERT_TRUE(node.Requests(0, 1).empty());
     ASSERT_NO_FATAL_FAILURE(VerifyIo(node, transport));
     cluster.Stop();

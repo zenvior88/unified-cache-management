@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       build:
-        description: Also rebuild the Agent and the Simulator with the existing scripts
+        description: Also build the full control-plane test suite
         type: boolean
         default: false
   push:
@@ -123,8 +123,8 @@ jobs:
         run: |
           docker exec "$CONTAINER" bash -ec '
             cmake -S kv_semantics/tests/simulator -B /build/io -DKV_DATAPLANE_STUB=ON -DKV_ROCE_CLIENT_ROOT=/work/client-source/kv_semantics
-            cmake --build /build/io --parallel 4 --target node_transport_test io_stub_tests io_node_dataplane_tests io_provider
-            ctest --test-dir /build/io -R "^io_(stub|node_dataplane)_tests$" --no-tests=error --output-on-failure
+            cmake --build /build/io --parallel 4 --target node_transport_test kv_cluster_simulator_test io_stub_tests io_node_dataplane_tests io_provider
+            ctest --test-dir /build/io -R "^(kv_cluster_simulator_test|io_stub_tests|io_node_dataplane_tests)$" --no-tests=error --output-on-failure
           '
 
       - name: Verify four concurrent RoCE clients against MemoryIoBackend

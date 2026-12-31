@@ -93,6 +93,18 @@ protected:
     detail::Directory directory;
 };
 
+TEST_F(NodeDataPlaneTest, MissingRoceDeviceCannotFallBackToSocket)
+{
+    config.transport = DataTransport::Roce;
+    config.node_ips = {"127.0.0.1"};
+    config.roce_device = "missing-device";
+    cluster = std::make_unique<KVCluster>(config);
+    auto& node = cluster->AddNode();
+    EXPECT_THROW(node.Start(), std::runtime_error);
+    EXPECT_FALSE(node.IsRunning());
+    EXPECT_FALSE(node.DataPlane().IsRunning());
+}
+
 TEST_F(NodeDataPlaneTest, TheDataPlaneBelongsToItsNode)
 {
     auto& node = cluster->AddNode();

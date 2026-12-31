@@ -125,6 +125,35 @@ TEST(KVClusterTopologyTest, ValidateBeforeDispatch)
     EXPECT_THROW(KVCluster{options}, std::invalid_argument);
 }
 
+TEST(KVClusterTopologyTest, ExplicitAddressesAreLocalUniqueAndReusable)
+{
+    KVClusterConfig config{SIMULATOR_FAKE_AGENT_LIB};
+    config.node_ips = {"192.0.2.254"};
+    EXPECT_THROW(KVCluster{config}, std::invalid_argument);
+    config.node_ips = {"127.0.0.1", "127.0.0.1"};
+    EXPECT_THROW(KVCluster{config}, std::invalid_argument);
+
+    config.node_ips = {"127.0.0.1"};
+    KVCluster cluster(config);
+    EXPECT_EQ(cluster.AddNode().Ip(), "127.0.0.1");
+    EXPECT_THROW(cluster.AddNode(), std::out_of_range);
+    cluster.RemoveNode(0);
+    const auto& replacement = cluster.AddNode();
+    EXPECT_EQ(replacement.Ip(), "127.0.0.1");
+    EXPECT_EQ(replacement.Id(), 1);
+}
+
+TEST(KVClusterTopologyTest, RoceRequiresDeviceAndExplicitAddresses)
+{
+    KVClusterConfig config{SIMULATOR_FAKE_AGENT_LIB};
+    config.transport = DataTransport::Roce;
+    config.node_ips = {"127.0.0.1"};
+    EXPECT_THROW(KVCluster{config}, std::invalid_argument);
+    config.roce_device = "missing-device";
+    config.node_ips.clear();
+    EXPECT_THROW(KVCluster{config}, std::invalid_argument);
+}
+
 TEST(KVClusterTopologyTest, RecreateSharedPool)
 {
     KVCluster cluster({SIMULATOR_FAKE_AGENT_LIB});

@@ -20,8 +20,39 @@ It supports batch Store/Load, Exist, Delete and KeepAlive with one RC QP per ses
 Run `kv-roce-worker IP PORT DEVICE GID [--recover]` on an isolated test network.
 Each process owns its store. In recovery mode the first Store commits without a
 completion and a second connection reads it back from the same backend. Separate
-Socket and RoCE processes do not share live data. The workflow exercises four
+Socket and RoCE processes do not share live data. The standalone checks run four
 independent client/worker pairs without a MON or an Agent.
+
+## Managed node transports
+
+The cluster defaults to Socket when its worker is built. An Agent-only build
+keeps working without that binary. A RoCE cluster must have the verbs worker,
+an explicit device and a list of IPv4 addresses already configured on the host.
+
+```cpp
+sim::KVClusterConfig config;
+config.agent_library = agentLibrary;
+config.transport = sim::DataTransport::Roce;
+config.roce_device = "rxe0";
+config.node_ips = {"10.200.0.11", "10.200.0.12"};
+sim::KVCluster cluster(config);
+cluster.AddNode();
+cluster.AddNode();
+cluster.Start();
+```
+
+Each address is leased to one node until removal. Stop and restart preserve
+its address. The Agent registers on port 6800 by default and the worker binds
+the same IP on port 6810. The worker finds the GID matching this IP on port 1.
+The MON can stay on loopback in a shared network namespace. Only the CI host
+script creates addresses and devices.
+
+The managed RoCE process accepts successive single-QP sessions and retains
+its backend across disconnects. Both transports use the same control channel.
+Restarting the Agent keeps the worker alive. Restarting the worker clears
+its memory store. Stopping a node stops both processes. The lifecycle test
+passes the validated endpoint to the client explicitly and does not depend
+on native client discovery.
 
 ## Choose a test entry point
 
@@ -102,7 +133,7 @@ EXPECT_EQ(device.EntryCount(), 0u);
 
 Use `channel.Store` and `channel.Retrieve` for ordinary requests. Reserve
 `channel.Exchange(frame)` for tests that modify wire fields directly.
-[io_frames.h](../tests/io_frames.h) contains only test helpers. An `SocketFrame`
+[io_frames.h](../tests/io_frames.h) contains only test helpers. A `SocketFrame`
 carries the SQE, memory segments and payload because a worker cannot dereference
 addresses in another process. The production client uses `SocketTransProvider` for this transport.
 
