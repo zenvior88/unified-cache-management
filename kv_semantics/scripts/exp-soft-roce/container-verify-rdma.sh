@@ -150,10 +150,18 @@ section "2. RDMA CM: rping (two processes)"
 if command -v rping >/dev/null 2>&1; then
     # rping writes to a pipe or a file here, so its stdout is block buffered and
     # a killed server would leave no trace. stdbuf keeps the probe readable.
+    echo "--- does the rping binary run at all ---"
+    timeout 5 rping -h > /tmp/rping-help.log 2>&1
+    echo "rping -h exit=$?"
+    head -20 /tmp/rping-help.log
     echo "--- rping server probe, bound to $IP ---"
-    timeout 5 stdbuf -o0 -e0 rping -s -a "$IP" -p 18520 -v 2>&1 | head -30 || true
+    timeout 5 stdbuf -o0 -e0 rping -s -a "$IP" -p 18520 -v > /tmp/rping-probe.log 2>&1
+    echo "rping probe exit=$? (124 means it was still running after 5s)"
+    cat /tmp/rping-probe.log
     echo "--- rping server probe, no source address ---"
-    timeout 5 stdbuf -o0 -e0 rping -s -p 18521 -v 2>&1 | head -30 || true
+    timeout 5 stdbuf -o0 -e0 rping -s -p 18521 -v > /tmp/rping-probe2.log 2>&1
+    echo "rping probe exit=$? (124 means it was still running after 5s)"
+    cat /tmp/rping-probe2.log
     run_pair rping 18516 \
         stdbuf -o0 -e0 rping -s -a "$IP" -p 18516 -C 5 -S 1024 -v \
         :: \
