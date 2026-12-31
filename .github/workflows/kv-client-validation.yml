@@ -1,22 +1,37 @@
-name: KV Soft-RoCE Experiment
+name: KV Client Validation
 
 on:
   workflow_dispatch:
     inputs:
-      build:
-        description: Run Agent suites including concurrency, excluding scale
+      legacy_adapter:
+        description: Also run the in-tree client adapter against MON
         type: boolean
         default: false
   push:
-    branches: [exp/kv-soft-roce]
+    branches: [exp/kv-soft-roce, ci/kv-agent-io-stub, ci/kv-io-sim-no-client]
     paths:
-      - '.github/workflows/kv-soft-roce-exp.yml'
+      - '.github/workflows/kv-client-validation.yml'
       - 'kv_semantics/scripts/exp-soft-roce/**'
-      - 'kv_semantics/scripts/run-kv-agent-parallel.sh'
+      - 'kv_semantics/scripts/build-kv-agent.sh'
+      - 'kv_semantics/scripts/ceph/**'
+      - 'kv_semantics/agent/**'
       - 'kv_semantics/tests/simulator/**'
+      - 'kv_semantics/tests/agent/**'
+      - 'kv_semantics/src/trans/proto/**'
+      - 'kv_semantics/src/client/**'
+      - 'kv_semantics/include/**'
+      - 'kv_semantics/src/common/third_party/xxhash/**'
+  pull_request:
+    paths:
+      - 'kv_semantics/tests/simulator/**'
+      - 'kv_semantics/tests/agent/**'
+      - 'kv_semantics/src/trans/proto/**'
+      - 'kv_semantics/src/client/**'
+      - 'kv_semantics/include/**'
+      - 'kv_semantics/src/common/third_party/xxhash/**'
 
 concurrency:
-  group: kv-soft-roce-exp-${{ github.ref }}
+  group: kv-client-validation-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -27,36 +42,8 @@ env:
   IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
 
 jobs:
-  agent:
-    name: Agent validation
-    if: inputs.build || contains(github.event.head_commit.message, '[full]')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Build Agent, smoke tools and control-plane tests
-        run: |
-          mkdir -p "$RUNNER_TEMP/kv-build"
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -v "$RUNNER_TEMP/kv-build:/build" "$IMAGE" bash -ec '
-              kv_semantics/scripts/build-kv-agent.sh /build/agent
-              kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
-              ctest --test-dir /build/simulator --no-tests=error --output-on-failure -R "^kv_cluster_simulator_test$"
-            '
-
-      - name: Run smoke, functional, recovery, network and concurrency in parallel
-        timeout-minutes: 30
-        env:
-          KV_CASE_REPEATS: 3
-        run: |
-          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
-            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports" --concurrency
-
   kvclient:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'exp/kv-soft-roce')
     name: KVClient Socket and Soft-RoCE
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -173,3 +160,97 @@ jobs:
           sudo rdma link del "${RXE_DEV:-rxe0}" 2>/dev/null || true
           sudo ip link del "${RXE_IFACE:-rxe-veth0}" 2>/dev/null || true
           echo "cleanup done"
+
+  unit:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_name != 'exp/kv-soft-roce')
+    name: io stub core unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ make libgtest-dev nlohmann-json3-dev
+
+      - name: Configure
+        run: cmake -S kv_semantics/tests/simulator -B build -DKV_DATAPLANE_STUB=ON
+
+      - name: Build
+        run: cmake --build build -j4
+
+      - name: Run io stub unit tests
+        run: ctest --test-dir build -L io-stub --no-tests=error --output-on-failure
+
+  legacy-adapter:
+    if: inputs.legacy_adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Agent and smoke tools
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      # The image has no git and no CA bundle, so the vendored dependencies
+      # cannot be fetched until both are installed. Everything is built with the
+      # image toolchain, which keeps the client and the tests ABI compatible.
+      - name: Build the production KV client inside the image
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              apt-get update -qq
+              # Installed per run, not baked into the image.
+              apt-get install -y --no-install-recommends git ca-certificates python3-dev \
+                libfmt-dev libspdlog-dev zlib1g-dev
+              git config --global --add safe.directory "*"
+              rm -rf /build/src
+              cp -a /work /build/src
+              cmake -S /build/src -B /build/client -DCMAKE_BUILD_TYPE=Debug \
+                -DBUILD_UCM_SPARSE=OFF -DBUILD_UNIT_TESTS=OFF \
+                -DRUNTIME_ENVIRONMENT=simu -DBUILD_UCM_ASU=ON
+              cmake --build /build/client --target kv_client --parallel 4
+              client=$(find /build/client -name "libkv_client.so*" | head -1)
+              [ -n "$client" ] || { echo "libkv_client.so not found" >&2; exit 1; }
+              dirs=$(find /build/client -name "*.so*" -printf "%h\n" | sort -u | tr "\n" ":")
+              { echo "export KV_CLIENT_LIB=$client"; echo "export KV_CLIENT_LD=$dirs"; } > /build/client-env.sh
+              cat /build/client-env.sh'
+
+      - name: Build the simulator with the Agent library and the adapter
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              . /build/client-env.sh
+              cmake -S /work/kv_semantics/tests/simulator -B /build/simulator -DBUILD_TESTING=ON \
+                -DKV_AGENT_LIBRARY=/build/agent/lib/libkv_agent.so \
+                -DKV_DATAPLANE_STUB=ON -DKV_DATAPLANE_ADAPTER=ON \
+                -DKV_DATAPLANE_KV_CLIENT_LIB="$KV_CLIENT_LIB"
+              cmake --build /build/simulator --parallel 4'
+
+      - name: Run the management plus IO cases
+        run: |
+          docker run --rm --init --network none \
+            -e KV_CEPH_PROFILE=fast \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" bash -lc '
+              set -e
+              . /build/client-env.sh
+              export LD_LIBRARY_PATH="$KV_CLIENT_LD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              ctest --test-dir /build/simulator -L dataplane --no-tests=error --output-on-failure'
