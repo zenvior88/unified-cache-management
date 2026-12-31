@@ -29,7 +29,10 @@ filter=$1
 binary=$2
 budget=180
 case "$filter" in
-    --gtest_filter=AgentScaleTest.*) budget=1200 ;;
+    --gtest_filter=AgentScaleTest.*)
+        budget=1200
+        export KV_SCALE_FAST_PAXOS=1
+        ;;
     --gtest_filter=AgentNetworkTest.*)
         command -v nft >/dev/null || { echo "Network tests require nft and NET_ADMIN" >&2; exit 1; }
         ;;

@@ -27,9 +27,8 @@ agent=$(realpath "${1:-agent-build}")
 build=${2:-sim-build}
 suite=${3:-functional}
 if [[ ${KV_NETWORK_FAULTS:-0} == 1 && $# -lt 3 ]]; then suite=network; fi
-options=()
 case "$suite" in
-    scale) label="^scale$"; options=(-V) ;;
+    scale) label="^scale$" ;;
     functional|recovery|network|concurrency) label="^$suite$" ;;
     all) label='^agent$' ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
@@ -43,5 +42,16 @@ if [[ "$results" != "$build" ]]; then
     mkdir -p "$results"
     cp "$build/CTestTestfile.cmake" "$results/"
 fi
+status=0
 ctest --test-dir "$results" --no-tests=error --output-on-failure \
-    "${options[@]}" -L "$label" -R "${4:-.*}"
+    -L "$label" -R "${4:-.*}" || status=$?
+
+# CTest already prints diagnostics for failures. Summarize only passing cases.
+if [[ $suite == scale && -f $results/Testing/Temporary/LastTest.log ]]; then
+    awk '
+        /^[0-9]+\/[0-9]+ Testing: / { name=$3; summary="" }
+        /^[[:alpha:]]+ completed=[0-9]+ failed=0 slow=0 seconds: min=/ { summary=summary name " " $0 "\n" }
+        /^Test Passed[.]/ { printf "%s", summary }
+    ' "$results/Testing/Temporary/LastTest.log"
+fi
+exit "$status"

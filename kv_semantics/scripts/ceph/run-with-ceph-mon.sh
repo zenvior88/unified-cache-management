@@ -27,6 +27,16 @@ cleanup_monitor() {
 check_test_policy() {
     local config
     config=$(timeout 10 ceph --admin-daemon "$root/mon.asok" config show)
+    if [[ ${KV_SCALE_FAST_PAXOS:-0} == 1 ]]; then
+        jq -e '
+            (.paxos_propose_interval | tonumber) == 0.01 and
+            (.paxos_min_wait | tonumber) == 0.001
+        ' <<<"$config" >/dev/null || {
+            echo "Unexpected effective MON Paxos intervals" >&2
+            jq -c '{paxos_propose_interval, paxos_min_wait}' <<<"$config" >&2
+            return 1
+        }
+    fi
     jq -e --argjson report "$KV_REPORT_TIMEOUT" --argjson out "$KV_DOWN_OUT" --arg auto_in "$KV_AUTO_MARK_IN" '
         (.mon_osd_report_timeout | tonumber) == $report and
         (.mon_osd_down_out_interval | tonumber) == $out and
@@ -108,6 +118,12 @@ mon osd auto mark auto out in = true
 mon osd adjust down out interval = false
 mon osd down out subtree limit = osd
 POLICY
+    fi
+    if [[ ${KV_SCALE_FAST_PAXOS:-0} == 1 ]]; then
+        cat >>"$CEPH_CONF" <<PAXOS
+paxos propose interval = 0.01
+paxos min wait = 0.001
+PAXOS
     fi
     monitor init "$fsid"
     (cd "$root" && exec ceph-mon -i a -c "$CEPH_CONF" -f) >"$root/mon.log" 2>&1 &
