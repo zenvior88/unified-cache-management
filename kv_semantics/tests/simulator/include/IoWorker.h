@@ -28,7 +28,7 @@
 // and its clients. It belongs to the simulator layer, not to the core: it needs
 // POSIX sockets, and the control names go with the JSON channel.
 //
-// Data channel: one io::IoFrame per message on a connected stream socket,
+// Data channel: one io::SocketFrame per message on a connected stream socket,
 // prefixed by its little endian byte count. A request carries the SQE dword
 // grid, the client memory segments the request refers to, and the bytes behind
 // them. The answer has the same shape: the dword grid is the flag buffer a
@@ -54,7 +54,7 @@
 // The core headers: the wire format with the frames, and the base data with
 // the namespace id.
 #include "IoData.h"
-#include "IoWire.h"
+#include "SocketFrame.h"
 
 namespace sim::detail {
 
@@ -105,7 +105,7 @@ inline bool ReceiveAll(int fd, std::uint8_t* data, std::size_t size)
 }
 
 // Throws std::runtime_error when the channel fails.
-inline void SendFrame(int fd, const io::IoFrame& frame)
+inline void SendFrame(int fd, const io::SocketFrame& frame)
 {
     const auto bytes = io::EncodeFrame(frame);
     if (bytes.size() > kMaxFrameBytes) {
@@ -127,7 +127,7 @@ inline void SendFrame(int fd, const io::IoFrame& frame)
 // Returns std::nullopt when the peer closed the channel between two messages.
 // Throws std::runtime_error when the channel fails or closes inside a message,
 // and std::invalid_argument when the bytes are not a frame.
-inline std::optional<io::IoFrame> ReceiveFrame(int fd)
+inline std::optional<io::SocketFrame> ReceiveFrame(int fd)
 {
     std::uint8_t prefix[4];
     if (!ReceiveAll(fd, prefix, sizeof prefix)) { return std::nullopt; }
@@ -144,7 +144,7 @@ inline std::optional<io::IoFrame> ReceiveFrame(int fd)
     return io::DecodeFrame(bytes.data(), bytes.size());
 }
 
-// One data channel: a connected stream socket that carries io::IoFrame
+// One data channel: a connected stream socket that carries io::SocketFrame
 // messages, each prefixed by its byte count. It owns the descriptor and the
 // bytes that arrived without forming a whole frame yet, so a caller only deals
 // in frames: the worker blocks in Receive(), a completion loop drains without
@@ -160,13 +160,13 @@ public:
     int Fd() const { return fd_; }
 
     // Writes one frame; throws std::runtime_error when the channel fails.
-    void Send(const io::IoFrame& frame) { SendFrame(fd_, frame); }
+    void Send(const io::SocketFrame& frame) { SendFrame(fd_, frame); }
 
     // Blocks until the next frame arrives. Returns std::nullopt when the peer
     // closed the channel between two messages, throws std::runtime_error when
     // it closed inside one, and std::invalid_argument when the bytes are not
     // a frame.
-    std::optional<io::IoFrame> Receive() { return ReceiveFrame(fd_); }
+    std::optional<io::SocketFrame> Receive() { return ReceiveFrame(fd_); }
 
     // Reads whatever arrived without waiting and calls handler for every whole
     // frame. A completion loop must never block on a node, so a channel whose
@@ -199,7 +199,7 @@ public:
                 return;
             }
             if (inbox_.size() < sizeof(std::uint32_t) + size) { return; }
-            io::IoFrame frame;
+            io::SocketFrame frame;
             try {
                 frame = io::DecodeFrame(inbox_.data() + sizeof(std::uint32_t), size);
             } catch (const std::exception&) {

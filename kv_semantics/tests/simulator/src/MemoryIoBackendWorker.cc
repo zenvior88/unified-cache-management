@@ -26,7 +26,7 @@
 // serving relation and its own faults, reachable over two channels.
 //
 // Data channel. A stream socket on the endpoint of the init packet. Every
-// message is an io::IoFrame, prefixed by its byte count as detail/IoWorker.h
+// message is an io::SocketFrame, prefixed by its byte count as detail/IoWorker.h
 // describes: the SQE dword grid, the client memory segments the request refers
 // to, and the bytes behind them. The device resolves request addresses into
 // those bytes, so it never needs client memory. The answer is the same frame
@@ -128,13 +128,13 @@ public:
 
     // Runs one request frame and returns the answer frame, or std::nullopt
     // when the completion is dropped on purpose.
-    std::optional<io::IoFrame> Answer(io::IoFrame& frame);
+    std::optional<io::SocketFrame> Answer(io::SocketFrame& frame);
 
     // Applies one control request and returns its result.
     Json Control(const Json& request);
 
 private:
-    io::IoFrame Completion(const io::IoFrame& frame, const io::Cqe& cqe,
+    io::SocketFrame Completion(const io::SocketFrame& frame, const io::Cqe& cqe,
                            std::size_t resultDwords) const;
 
     const std::uint32_t id_;
@@ -154,7 +154,7 @@ Node::Node(std::uint32_t id, const io::Endpoint& endpoint, std::filesystem::path
     handle_ = backend_.Connect(endpoint_);
 }
 
-std::optional<io::IoFrame> Node::Answer(io::IoFrame& frame)
+std::optional<io::SocketFrame> Node::Answer(io::SocketFrame& frame)
 {
     std::lock_guard lock(mutex_);
     // The backend resolves the node from the connection, so the node id of a
@@ -196,7 +196,7 @@ std::optional<io::IoFrame> Node::Answer(io::IoFrame& frame)
     return Completion(frame, cqe, resultDwords);
 }
 
-io::IoFrame Node::Completion(const io::IoFrame& frame, const io::Cqe& cqe,
+io::SocketFrame Node::Completion(const io::SocketFrame& frame, const io::Cqe& cqe,
                              std::size_t resultDwords) const
 {
     // The dword grid of an answer is the flag buffer a client of this request
@@ -206,7 +206,7 @@ io::IoFrame Node::Completion(const io::IoFrame& frame, const io::Cqe& cqe,
                       0);
     io::PublishCqe(dwords.data(), cqe);
 
-    io::IoFrame answer;
+    io::SocketFrame answer;
     answer.nodeId = id_;
     answer.cid = cqe.cid;
     // The segments and the payload are the request's, so the client can map the

@@ -77,7 +77,7 @@ inline detail::FrameChannel Connect(const io::Endpoint& endpoint)
     return detail::FrameChannel(fd);
 }
 
-inline io::IoFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
+inline io::SocketFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
                                std::uint32_t namespaceId, const io::Key& key,
                                const io::Bytes& bytes)
 {
@@ -90,7 +90,7 @@ inline io::IoFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std::uin
     sqe.length = static_cast<std::uint32_t>(bytes.size());
     sqe.keys.push_back(key);
 
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = nodeId;
     frame.cid = cid;
     frame.sqe = io::EncodeSqe(sqe);
@@ -101,7 +101,7 @@ inline io::IoFrame SingleFrame(std::uint32_t nodeId, io::Opcode opcode, std::uin
 
 // One frame for a whole batch: every item gets its own client range and its
 // own place in the payload.
-inline io::IoFrame BatchFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
+inline io::SocketFrame BatchFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint16_t cid,
                               std::uint32_t namespaceId, const std::vector<BatchItem>& items)
 {
     io::Sqe sqe;
@@ -109,7 +109,7 @@ inline io::IoFrame BatchFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint
     sqe.opcode = opcode;
     sqe.namespaceId = namespaceId;
 
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = nodeId;
     frame.cid = cid;
     std::uint32_t offset = 0;
@@ -126,14 +126,14 @@ inline io::IoFrame BatchFrame(std::uint32_t nodeId, io::Opcode opcode, std::uint
 
 // The probe of the data plane: no namespace, no key and no client memory, so
 // the frame carries the SQE grid alone.
-inline io::IoFrame KeepAliveFrame(std::uint32_t nodeId, std::uint16_t cid)
+inline io::SocketFrame KeepAliveFrame(std::uint32_t nodeId, std::uint16_t cid)
 {
     io::Sqe sqe;
     sqe.cid = cid;
     sqe.opcode = io::Opcode::kKeepAlive;
     sqe.fixedBits = 0;
 
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = nodeId;
     frame.cid = cid;
     frame.sqe = io::EncodeSqe(sqe);
@@ -149,7 +149,7 @@ public:
     {
     }
 
-    using Reply = std::optional<io::IoFrame>;
+    using Reply = std::optional<io::SocketFrame>;
 
     Reply Store(std::uint16_t cid, std::uint32_t ns, const io::Key& key, const io::Bytes& value,
                 int waitMs = kAnswerWaitMs)
@@ -181,7 +181,7 @@ public:
 
     // Sends one request frame and returns the answer, or std::nullopt when the
     // node answers nothing within the wait.
-    Reply Exchange(const io::IoFrame& request, int waitMs = kAnswerWaitMs)
+    Reply Exchange(const io::SocketFrame& request, int waitMs = kAnswerWaitMs)
     {
         channel_.Send(request);
         pollfd waiting{channel_.Fd(), POLLIN, 0};
@@ -195,7 +195,7 @@ private:
 };
 
 // One key and one client buffer: the frame of a Store or a Retrieve.
-inline io::CqeView Completion(const io::IoFrame& answer, io::Opcode opcode,
+inline io::CqeView Completion(const io::SocketFrame& answer, io::Opcode opcode,
                               std::uint16_t batchNumber = 0)
 {
     return io::DecodeCqe(answer.sqe.data(), opcode, batchNumber);
@@ -203,7 +203,7 @@ inline io::CqeView Completion(const io::IoFrame& answer, io::Opcode opcode,
 
 // The bytes the device wrote into a client range, through the segments the
 // answer echoes.
-inline io::Bytes Returned(const io::IoFrame& answer, std::uint64_t address, std::size_t length)
+inline io::Bytes Returned(const io::SocketFrame& answer, std::uint64_t address, std::size_t length)
 {
     const auto resolve = io::MakeFrameResolver(answer);
     const auto* bytes = resolve(address, length);

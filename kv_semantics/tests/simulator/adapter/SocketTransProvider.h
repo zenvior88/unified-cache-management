@@ -38,7 +38,7 @@
 namespace sim::adapter {
 
 // The provider interface over the data socket of a node process. A socket
-// cannot reach client memory, so a request travels as an io::IoFrame: the SQE
+// cannot reach client memory, so a request travels as an io::SocketFrame: the SQE
 // dword grid, the client ranges it refers to, and the bytes behind them.
 //
 // Every channel is one connection to one node process. Send posts a frame and
@@ -94,8 +94,8 @@ private:
 
     std::shared_ptr<Channel> Find(ConnectionHandle handle);
     kv::Status SendOne(const SendIoBatch& batch);
-    void Pack(io::IoFrame& frame, const io::Sqe& sqe);
-    void Publish(Channel& channel, const io::IoFrame& answer);
+    void Pack(io::SocketFrame& frame, const io::Sqe& sqe);
+    void Publish(Channel& channel, const io::SocketFrame& answer);
     // Closes a channel and gives up what it still owed: an answer that will
     // never arrive must not keep the flag buffer of its request alive.
     static void CloseChannel(Channel& channel);

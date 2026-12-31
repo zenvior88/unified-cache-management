@@ -84,7 +84,7 @@ EXPECT_EQ(device.EntryCount(), 0u);
 
 Use `channel.Store` and `channel.Retrieve` for ordinary requests. Reserve
 `channel.Exchange(frame)` for tests that modify wire fields directly.
-[io_frames.h](../tests/io_frames.h) contains only test helpers. An `IoFrame`
+[io_frames.h](../tests/io_frames.h) contains only test helpers. An `SocketFrame`
 carries the SQE, memory segments and payload because a worker cannot dereference
 addresses in another process. The production client uses `SocketTransProvider` for this transport.
 

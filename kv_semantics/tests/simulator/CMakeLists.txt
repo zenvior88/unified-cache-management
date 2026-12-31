@@ -45,6 +45,8 @@ add_library(kv_io_stub STATIC
     src/detail/IoData.cc
     src/detail/MemoryIoBackend.cc)
 target_include_directories(kv_io_stub PUBLIC include)
+add_library(kv_socket_frame STATIC src/detail/SocketFrame.cc)
+target_include_directories(kv_socket_frame PUBLIC include)
 add_library(kv_io_control STATIC src/detail/WorkerControl.cc)
 target_include_directories(kv_io_control PUBLIC include)
 target_link_libraries(kv_io_control PUBLIC kv_io_stub nlohmann_json::nlohmann_json)
@@ -130,7 +132,7 @@ if(BUILD_TESTING)
 
         add_io_test(io_stub_tests
             SOURCES tests/io_wire_test.cc tests/io_backend_test.cc tests/io_file_store_test.cc
-            LINK kv_io_stub GTest::Main
+            LINK kv_io_stub kv_socket_frame GTest::Main
             LABELS io-stub TIMEOUT 60)
 
         # Contract test: the only place where the test-side codec and the
@@ -152,13 +154,13 @@ if(BUILD_TESTING)
         # starts it and talks to both channels. They live outside the core,
         # because they need POSIX sockets and JSON.
         add_executable(kv-memory-io-backend-worker src/MemoryIoBackendWorker.cc)
-        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_control kv_process)
+        target_link_libraries(kv-memory-io-backend-worker PRIVATE kv_io_control kv_process kv_socket_frame)
 
         # The data plane as an execution body of a node: the node identity it
         # shares, its own lifecycle, and the two failure levels.
         add_io_test(io_node_dataplane_tests
             SOURCES tests/io_node_dataplane_test.cc
-            LINK kv_io_stub kv_cluster_simulator kv_process GTest::Main
+            LINK kv_io_stub kv_socket_frame kv_cluster_simulator kv_process GTest::Main
             DEFINITIONS SIMULATOR_FAKE_AGENT_LIB="$<TARGET_FILE:simulator_fake_agent>"
             DEPENDS kv-memory-io-backend-worker simulator_fake_agent
             LABELS io-stub TIMEOUT 120)
@@ -166,7 +168,7 @@ if(BUILD_TESTING)
         add_library(io_provider STATIC
             adapter/StubTransProvider.cc
             adapter/SocketTransProvider.cc)
-        target_link_libraries(io_provider PUBLIC kv_dataplane_headers kv_io_stub)
+        target_link_libraries(io_provider PUBLIC kv_dataplane_headers kv_io_stub kv_socket_frame)
 
         # Optional end-to-end checks through the production client.
         if(KV_DATAPLANE_ADAPTER AND KV_DATAPLANE_KV_CLIENT_LIB)

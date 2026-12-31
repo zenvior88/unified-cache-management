@@ -28,7 +28,7 @@ flowchart LR
     subgraph D[数据面 · 按 Key 路由]
         direction TB
         C[生产 KvClient<br/>按 ns 选视图，按 Key 路由]:::prod
-        S[SocketTransProvider<br/>TCP · IoFrame]:::io
+        S[SocketTransProvider<br/>TCP · SocketFrame]:::io
         C -->|ns ID + Key| S
         S -->|发往 A| WA[盘框进程 A<br/>MemoryIoBackend<br/>IoStore A]:::io
         S -->|发往 B| WB[盘框进程 B<br/>MemoryIoBackend<br/>IoStore B]:::io
@@ -68,7 +68,7 @@ flowchart TB
     subgraph W[节点 A · 盘框进程]
         direction TB
         CTRL[WorkerControl<br/>配置与诊断]:::bridge
-        IO[数据端口<br/>接收 IoFrame]:::bridge
+        IO[数据端口<br/>接收 SocketFrame]:::bridge
         B[MemoryIoBackend<br/>执行设备命令]:::device
         S[(IoStore<br/>节点 A 的数据)]:::device
         CTRL --> B
@@ -192,7 +192,7 @@ sequenceDiagram
     T->>C: Wait(TaskId)
     C->>C: 解析 ns ID 与 Key，按该 ns 快照选节点
     C->>P: 提交 SQE 与内存段
-    P->>W: TCP 发送 IoFrame（CID、命令、内存段、数据）
+    P->>W: TCP 发送 SocketFrame（CID、命令、内存段、数据）
     W->>B: 解析帧并调用 Submit
     B->>B: 检查服务集合与故障，写入 IoStore，记录请求
     B-->>W: CQE 与逐项结果

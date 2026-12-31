@@ -161,44 +161,4 @@ constexpr std::size_t ResultDwords(Opcode opcode, std::uint16_t batchNumber)
 // single buffer.
 using AddressResolver = std::function<std::uint8_t*(std::uint64_t address, std::size_t length)>;
 
-// One message of the socket transport between the client side and a node
-// process. A real DPU reaches client memory over RDMA; a socket cannot, so the
-// bytes the request refers to travel with the request.
-// One client memory range the request refers to, and where its bytes sit in the
-// frame payload.
-struct IoSegment {
-    std::uint64_t address{};
-    std::uint32_t length{};
-    std::uint32_t payloadOffset{};
-};
-
-using SegmentList = std::vector<IoSegment>;
-
-struct IoFrame {
-    std::uint32_t nodeId{};
-    std::uint16_t cid{};
-    // The complete SQE dword grid, as the codec produced it.
-    Dwords sqe;
-    // Client memory ranges the request refers to.
-    SegmentList segments;
-    // Bytes the request writes into the device, or bytes the device returns.
-    Bytes payload;
-};
-
-// Frame layout, all integers little endian:
-//   magic "KVIO" | nodeId | cid | reserved | sqe dwords | payload bytes |
-//   segment count | segments | sqe dwords | payload
-Bytes EncodeFrame(const IoFrame& frame);
-
-// Throws std::invalid_argument when the bytes are not a complete frame.
-IoFrame DecodeFrame(const std::uint8_t* data, std::size_t size);
-
-// Resolves a request address to the bytes the frame carries, or nullptr when
-// the address is not covered. The resolver borrows the frame, so it must not
-// outlive it; the device writes read data through the returned pointer.
-AddressResolver MakeFrameResolver(const IoFrame& frame);
-
-inline constexpr std::size_t kFrameHeaderBytes = 24;
-inline constexpr std::size_t kFrameSegmentBytes = 16;
-
 }  // namespace sim::io

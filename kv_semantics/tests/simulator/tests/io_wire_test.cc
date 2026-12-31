@@ -27,7 +27,7 @@
 #include <stdexcept>
 #include <vector>
 #include "IoData.h"
-#include "IoWire.h"
+#include "SocketFrame.h"
 
 namespace {
 using namespace sim::io;
@@ -499,9 +499,9 @@ TEST(IoData, KeysAndValuesAreDeterministic)
 namespace {
 using namespace sim;
 
-TEST(IoFrame, RoundTripKeepsEveryField)
+TEST(SocketFrame, RoundTripKeepsEveryField)
 {
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = 3;
     frame.cid = 0x1234;
     frame.sqe = {1, 2, 3, 0xDEADBEEF};
@@ -515,7 +515,7 @@ TEST(IoFrame, RoundTripKeepsEveryField)
     EXPECT_EQ(decoded.payload, frame.payload);
 }
 
-TEST(IoFrame, CarriesAnEncodedSqeUnchanged)
+TEST(SocketFrame, CarriesAnEncodedSqeUnchanged)
 {
     io::Sqe sqe;
     sqe.opcode = io::Opcode::kStore;
@@ -523,7 +523,7 @@ TEST(IoFrame, CarriesAnEncodedSqeUnchanged)
     sqe.namespaceId = 42;
     sqe.bufferLength = 512;
     sqe.keys.push_back(io::MakeKey(5));
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = 1;
     frame.cid = sqe.cid;
     frame.sqe = io::EncodeSqe(sqe);
@@ -537,9 +537,9 @@ TEST(IoFrame, CarriesAnEncodedSqeUnchanged)
     EXPECT_EQ(roundTripped.keys.front(), io::MakeKey(5));
 }
 
-TEST(IoFrame, ResolvesRequestAddressesToTheCarriedBytes)
+TEST(SocketFrame, ResolvesRequestAddressesToTheCarriedBytes)
 {
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.segments.push_back({0x1000, 8, 0});
     frame.segments.push_back({0x2000, 4, 8});
     frame.payload.assign(12, 0);
@@ -557,9 +557,9 @@ TEST(IoFrame, ResolvesRequestAddressesToTheCarriedBytes)
     EXPECT_EQ(frame.payload[8], 0xAB);
 }
 
-TEST(IoFrame, RejectsIncompleteAndForeignBytes)
+TEST(SocketFrame, RejectsIncompleteAndForeignBytes)
 {
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.sqe = {1, 2};
     const auto bytes = io::EncodeFrame(frame);
 

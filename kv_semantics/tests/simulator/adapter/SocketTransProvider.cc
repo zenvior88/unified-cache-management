@@ -202,7 +202,7 @@ kv::Status SocketTransProvider::SendOne(const SendIoBatch& batch)
         return kv::Status::Error(kv::StatusCode::INVALID_ARGUMENT, error.what());
     }
 
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = nodeId_;
     frame.cid = sqe.cid;
     frame.sqe.assign(dwords, dwords + count);
@@ -239,7 +239,7 @@ kv::Status SocketTransProvider::SendOne(const SendIoBatch& batch)
 
 // Copies the client ranges the request refers to into the frame, so the node
 // resolves request addresses into the payload instead of client memory.
-void SocketTransProvider::Pack(io::IoFrame& frame, const io::Sqe& sqe)
+void SocketTransProvider::Pack(io::SocketFrame& frame, const io::Sqe& sqe)
 {
     const auto append = [&](std::uint64_t address, std::uint32_t length) {
         if (address == 0 || length == 0) { return; }
@@ -272,11 +272,11 @@ void SocketTransProvider::PollCompletion()
         std::lock_guard io(channel->mutex);
         if (!channel->frames.IsOpen() || channel->pending.empty()) { continue; }
         channel->frames.Drain(
-            [this, &channel](const io::IoFrame& answer) { Publish(*channel, answer); });
+            [this, &channel](const io::SocketFrame& answer) { Publish(*channel, answer); });
     }
 }
 
-void SocketTransProvider::Publish(Channel& channel, const io::IoFrame& answer)
+void SocketTransProvider::Publish(Channel& channel, const io::SocketFrame& answer)
 {
     const auto waiting =
         std::find_if(channel.pending.begin(), channel.pending.end(),

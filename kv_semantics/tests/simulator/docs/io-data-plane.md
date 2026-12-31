@@ -107,7 +107,7 @@ bit 31   30   29:28   27:25   24:17   16
 
 `kv-memory-io-backend-worker` 把设备装进一个进程，两条通道：
 
-- **数据通道**：每个消息一个 `IoFrame`（magic、nodeId、cid、SQE dword 网格、客户端内存段与字节），单帧上限 64 MiB。socket 到不了客户端内存，所以请求引用的内存随请求一起走，设备把地址解析到帧内字节。
+- **数据通道**：每个消息一个 `SocketFrame`（magic、nodeId、cid、SQE dword 网格、客户端内存段与字节），单帧上限 64 MiB。socket 到不了客户端内存，所以请求引用的内存随请求一起走，设备把地址解析到帧内字节。
 - **控制通道**：JSON 包。init 包 `{"id", "address", "store"?}`（给了 `store` 就用文件盘框）；操作有 `setNamespaces`、`setBusy`、`setLinkFailure`、`setDelay`、`setDropCompletions`、`setForcedEntryResult`、`clearForcedEntryResults`、`setMembershipPolicy`、`status`、`violations`、`requests`。
 
 每个数据连接一个线程，节点自身的设备仍串行。
@@ -117,7 +117,8 @@ bit 31   30   29:28   27:25   24:17   16
 | 文件 | 内容 |
 |---|---|
 | `include/IoTypes.h` | opcode、key、状态码、逐 key 结果取值、请求与违规记录 |
-| `include/IoWire.h`、`src/detail/IoWire.cc` | SQE/CQE 编解码、帧编解码、结果区打包 |
+| `include/IoWire.h`、`src/detail/IoWire.cc` | SQE/CQE 编解码、结果区打包 |
+| `include/SocketFrame.h`、`src/detail/SocketFrame.cc` | Socket 帧编解码及内存映射 |
 | `include/detail/IoStore.h`、`src/detail/IoStore.cc` | 存储接口与两种实现 |
 | `include/detail/MemoryIoBackend.h`、`src/detail/MemoryIoBackend.cc` | 设备 |
 | `include/IoWorker.h`、`src/MemoryIoBackendWorker.cc`、`include/detail/WorkerControl.h` | 节点进程的两条通道与控制操作 |

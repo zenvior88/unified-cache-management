@@ -475,7 +475,7 @@ TEST_F(DeviceIoTest, KeepAliveProbesTheNodeOverTheDataSocket)
 
 TEST_F(DeviceIoTest, AMalformedKeepAliveIsRefused)
 {
-    io::IoFrame frame = tests::KeepAliveFrame(device.Id(), 9);
+    io::SocketFrame frame = tests::KeepAliveFrame(device.Id(), 9);
     // A probe leaves the fixed bits clear, so one that carries them is a grid
     // the device cannot accept.
     frame.sqe[0] |= (io::kFixedBits << 14);
@@ -490,7 +490,7 @@ TEST_F(DeviceIoTest, AMalformedKeepAliveIsRefused)
 
 TEST_F(DeviceIoTest, AnUnsupportedOpcodeIsRefused)
 {
-    io::IoFrame frame = tests::KeepAliveFrame(device.Id(), 9);
+    io::SocketFrame frame = tests::KeepAliveFrame(device.Id(), 9);
     frame.sqe[0] = (frame.sqe[0] & ~0xFFU) | 0x7FU;
 
     const auto answer = channel.Exchange(frame);
@@ -503,7 +503,7 @@ TEST_F(DeviceIoTest, AnUnsupportedOpcodeIsRefused)
 
 TEST_F(DeviceIoTest, ARequestTheDeviceCannotDecodeIsRefused)
 {
-    io::IoFrame frame;
+    io::SocketFrame frame;
     frame.nodeId = device.Id();
     frame.cid = 9;
     // Shorter than an SQE, so the device cannot decode it.
