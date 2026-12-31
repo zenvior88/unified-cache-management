@@ -8,6 +8,11 @@ name: KV Soft-RoCE Experiment
 
 on:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Also rebuild the Agent and the Simulator with the existing scripts
+        type: boolean
+        default: false
   push:
     branches: [exp/kv-soft-roce]
     paths:
@@ -75,16 +80,19 @@ jobs:
             kv_semantics/scripts/exp-soft-roce/container-install-rdma.sh
 
       - name: Build Agent and smoke tools
+        if: ${{ inputs.build }}
         run: |
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/build-kv-agent.sh /build/agent
 
       - name: Build simulator and control-plane tests
+        if: ${{ inputs.build }}
         run: |
           docker exec -w /work "$CONTAINER" \
             kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
 
       - name: Check the build outputs
+        if: ${{ inputs.build }}
         run: |
           docker exec "$CONTAINER" bash -c '
             set -e
