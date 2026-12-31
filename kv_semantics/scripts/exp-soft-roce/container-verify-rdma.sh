@@ -28,24 +28,52 @@ ulimit -l
 echo "--- ip -br addr ---"
 ip -br addr
 echo "--- show_gids ---"
-show_gids 2>&1 || true
+show_gids 2>&1 || echo "(show_gids is not installed, the GID table is read from sysfs instead)"
 echo "--- ibv_devinfo -d $DEV -v ---"
 ibv_devinfo -d "$DEV" -v 2>&1 | head -80
 
 section "select the GID of $DEV that carries $IP"
+GID_DIR="/sys/class/infiniband/$DEV/ports/1/gids"
+GID_TYPES="/sys/class/infiniband/$DEV/ports/1/gid_attrs/types"
+
+# A sysfs GID is printed as eight hex groups, an IPv4 address shows up as the
+# IPv4 mapped form 0000:0000:0000:0000:0000:ffff:aabb:ccdd.
+ipv4_of_gid() {
+    local g=$1 high low
+    case "$g" in
+        *:ffff:*) ;;
+        *) return 1 ;;
+    esac
+    low=${g##*:}
+    high=${g%:*}
+    high=${high##*:}
+    printf '%d.%d.%d.%d\n' "$((16#${high:0:2}))" "$((16#${high:2:2}))" \
+        "$((16#${low:0:2}))" "$((16#${low:2:2}))"
+}
+
 GID_INDEX=""
-if command -v show_gids >/dev/null 2>&1; then
-    GID_INDEX=$(show_gids | awk -v ip="$IP" '{ for (i = 1; i <= NF; i++) if ($i == ip) { print $3; exit } }')
-fi
-if [ -z "$GID_INDEX" ]; then
-    GID_INDEX=$(ibv_devinfo -d "$DEV" -v 2>/dev/null | awk -v ip="::ffff:$IP" '
-        /GID\[/ { line = $0; gsub(/[ \t]/, "", line); if (index(line, ip)) { match($0, /GID\[[0-9]+\]/); s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); print s; exit } }')
-fi
+GID_VALUE=""
+for i in $(seq 0 63); do
+    [ -r "$GID_DIR/$i" ] || continue
+    g=$(cat "$GID_DIR/$i" 2>/dev/null || true)
+    [ -n "$g" ] || continue
+    type=$(cat "$GID_TYPES/$i" 2>/dev/null || echo unknown)
+    if v4=$(ipv4_of_gid "$g"); then
+        echo "gid[$i] = $g  ipv4=$v4  type=$type"
+        if [ "$v4" = "$IP" ]; then
+            case "$type" in
+                *v2*) GID_INDEX=$i; GID_VALUE=$g; break ;;
+                *) [ -n "$GID_INDEX" ] || { GID_INDEX=$i; GID_VALUE=$g; } ;;
+            esac
+        fi
+    else
+        echo "gid[$i] = $g  type=$type"
+    fi
+done
 if [ -z "$GID_INDEX" ]; then
     echo "FATAL: no GID for $IP on $DEV"
     exit 1
 fi
-GID_VALUE=$(ibv_devinfo -d "$DEV" -v 2>/dev/null | sed -n "s/.*GID\[ *${GID_INDEX}\]: *//p" | head -1)
 echo "device=$DEV ip=$IP gid_index=$GID_INDEX gid=$GID_VALUE"
 
 RESULTS=()
